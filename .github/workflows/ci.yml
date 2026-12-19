@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: fmt, clippy, test, doc
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Deliberately no toolchain action here. The ubuntu runner already has
+      # rustup, and rustup reads rust-toolchain.toml on the first cargo
+      # invocation, installing the pinned channel, components and profile
+      # itself. Going through a toolchain action would install one version and
+      # then have rustup override it, and that action selects on its own @rev
+      # rather than on the file. Letting the file drive the install is what
+      # makes the pin authoritative instead of decorative.
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace
+
+      # Broken intra-doc links fail the build rather than rendering silently.
+      - name: Docs
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps

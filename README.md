@@ -254,14 +254,22 @@ ztgw-config  ->  ztgw-identity  ->  ztgw-policy  ->  ztgw-gateway
 does not need to name the sub-crates directly.
 
 ```sh
-cargo test                                  # 59 tests: unit, integration, e2e
+cargo test                                  # 78 tests: unit, integration, e2e
 cargo clippy --all-targets -- -D warnings   # must stay clean
 cargo fmt
+cargo doc --no-deps                         # broken doc links are errors in CI
 ```
+
+Tests live beside the code they describe: `#[cfg(test)]` modules inside each
+crate cover internals that an integration test cannot reach, while the
+`tests/` directories drive the crates the way a downstream user would.
 
 The end-to-end suite in `crates/ztgw-gateway/tests/gateway.rs` runs a real hyper
 upstream on `127.0.0.1:0` and drives `Gateway::handle` directly, so it exercises
 the full route → authenticate → authorize → scrub → proxy path in-process.
+
+CI runs the same four commands on every push, using the toolchain pinned in
+`rust-toolchain.toml`.
 
 ## Limitations
 

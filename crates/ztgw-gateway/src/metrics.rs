@@ -45,3 +45,56 @@ impl Metrics {
         out
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fresh_set_of_counters_starts_at_zero() {
+        let rendered = Metrics::default().render();
+        assert!(rendered.contains("ztgw_requests_total 0\n"));
+        assert!(rendered.contains("ztgw_upstream_errors_total 0\n"));
+    }
+
+    #[test]
+    fn every_counter_is_declared_with_a_type() {
+        // Prometheus consumers rely on the TYPE line to know a series is a
+        // counter; a bare sample would be silently misinterpreted.
+        let rendered = Metrics::default().render();
+        for name in [
+            "ztgw_requests_total",
+            "ztgw_allowed_total",
+            "ztgw_denied_total",
+            "ztgw_auth_failed_total",
+            "ztgw_no_route_total",
+            "ztgw_upstream_errors_total",
+        ] {
+            assert!(
+                rendered.contains(&format!("# TYPE {name} counter\n")),
+                "missing TYPE for {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn counters_reflect_increments() {
+        let metrics = Metrics::default();
+        metrics.requests.fetch_add(3, Ordering::Relaxed);
+        metrics.allowed.fetch_add(2, Ordering::Relaxed);
+
+        let rendered = metrics.render();
+        assert!(rendered.contains("ztgw_requests_total 3\n"));
+        assert!(rendered.contains("ztgw_allowed_total 2\n"));
+        // Untouched counters stay at zero.
+        assert!(rendered.contains("ztgw_denied_total 0\n"));
+    }
+
+    #[test]
+    fn the_exposition_format_ends_every_line_with_a_newline() {
+        let rendered = Metrics::default().render();
+        assert!(rendered.ends_with('\n'), "must end with a newline");
+        // No blank lines, which the text format tolerates but wastes bytes on.
+        assert!(!rendered.contains("\n\n"));
+    }
+}

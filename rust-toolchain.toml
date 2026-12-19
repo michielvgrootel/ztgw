@@ -1,6 +1,8 @@
 [toolchain]
-# Pinned so CI and local builds agree on the edition-2024 features this crate
-# relies on. rustup will install this automatically; without rustup it is inert.
+# The single source of truth for which compiler this project builds with.
+# rustup reads this file automatically, so CI needs no toolchain step of its
+# own. Locally it only takes effect once rustup is installed; a bare Homebrew
+# cargo ignores it.
 channel = "1.99.0"
 components = ["rustfmt", "clippy"]
 profile = "minimal"

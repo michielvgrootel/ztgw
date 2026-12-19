@@ -241,3 +241,159 @@ fn string_array(value: Option<&serde_json::Value>) -> Vec<String> {
         })
         .unwrap_or_default()
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use ztgw_config::{IdentityMode, PostureRequirement};
+
+    fn claims(value: serde_json::Value) -> Claims {
+        serde_json::from_value(value).expect("claims must deserialize")
+    }
+
+    fn candidates(values: &[&str]) -> Vec<String> {
+        values.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn string_array_tolerates_a_missing_or_malformed_claim() {
+        assert!(string_array(None).is_empty());
+        // A scalar where an array was expected.
+        assert!(string_array(Some(&json!("admins"))).is_empty());
+        assert!(string_array(Some(&json!(42))).is_empty());
+        // Non-string members are dropped rather than failing the request.
+        let value = json!(["admins", 7, null, "users"]);
+        assert_eq!(string_array(Some(&value)), candidates(&["admins", "users"]));
+    }
+
+    #[test]
+    fn an_empty_candidate_set_accepts_any_subject() {
+        let principal = Principal {
+            subject: "alice".to_string(),
+            groups: candidates(&["users"]),
+            posture: DevicePosture::default(),
+        };
+        // An empty list means "unrestricted", not "nobody qualifies". This is
+        // what lets a policy match on subject alone.
+        assert!(principal.in_any_group(&[]));
+        assert!(principal.in_any_group(&candidates(&["users"])));
+        assert!(!principal.in_any_group(&candidates(&["admins"])));
+    }
+
+    #[test]
+    fn an_unstated_posture_property_denies() {
+        // The reason posture is Option<bool> and not bool: absent is not false.
+        let requested = PostureRequirement {
+            managed_device: true,
+            ..Default::default()
+        };
+
+        // Absent entirely.
+        assert!(!DevicePosture::default().satisfies(&requested));
+        // Stated, but false.
+        assert!(
+            !DevicePosture {
+                managed_device: Some(false),
+                ..Default::default()
+            }
+            .satisfies(&requested)
+        );
+        // Only Some(true) satisfies a requirement.
+        assert!(
+            DevicePosture {
+                managed_device: Some(true),
+                ..Default::default()
+            }
+            .satisfies(&requested)
+        );
+    }
+
+    #[test]
+    fn an_empty_requirement_is_satisfied_by_anything() {
+        assert!(DevicePosture::default().satisfies(&PostureRequirement::default()));
+    }
+
+    #[test]
+    fn every_required_property_must_hold() {
+        let requested = PostureRequirement {
+            managed_device: true,
+            disk_encrypted: true,
+            mfa: true,
+            compliant: true,
+        };
+        let posture = DevicePosture {
+            managed_device: Some(true),
+            disk_encrypted: Some(true),
+            mfa: Some(true),
+            // One failure is enough to fail the whole requirement.
+            compliant: Some(false),
+        };
+        assert!(!posture.satisfies(&requested));
+    }
+
+    #[test]
+    fn a_token_mentioning_no_posture_stays_unknown() {
+        let parsed = claims(json!({ "sub": "alice" }));
+        assert!(parsed.device.is_none());
+        assert_eq!(parsed.managed, None);
+
+        // The flattened block must stay empty rather than defaulting to false.
+        let nested = parsed.device.unwrap_or_default();
+        assert_eq!(nested.managed_device, None);
+        assert_eq!(nested.compliant, None);
+    }
+
+    #[test]
+    fn unmodelled_claims_are_retained_for_a_configured_groups_claim() {
+        // `roles` is not a modelled field, so it lands in `extra`. This is what
+        // lets `groups_claim` name an arbitrary claim without a rebuild.
+        let parsed = claims(json!({ "sub": "alice", "roles": ["admins", "users"] }));
+        assert_eq!(
+            string_array(parsed.extra.get("roles")),
+            candidates(&["admins", "users"])
+        );
+
+        // The default claim name is retained the same way.
+        let parsed = claims(json!({ "groups": ["a"] }));
+        assert_eq!(string_array(parsed.extra.get("groups")), candidates(&["a"]));
+    }
+
+    #[test]
+    fn a_verifier_requires_a_signing_key() {
+        // Disabled mode short-circuits config validation without requiring a
+        // key, so the authenticator has to refuse rather than build a verifier
+        // that would accept nothing.
+        let text = "[identity]\nmode = \"disabled\"\n\n[[routes]]\nname = \"api\"\nupstream = \"http://x\"\n";
+        let config = ztgw_config::Config::from_toml(text).expect("config must parse");
+        assert_eq!(config.identity.mode, IdentityMode::Disabled);
+
+        let err = Authenticator::new(&config.identity).unwrap_err();
+        assert!(
+            err.to_string().contains("no verification key"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn an_unparseable_public_key_is_rejected_when_building() {
+        // Failing at startup beats failing on the first request.
+        let text = "[identity]\npublic_key_pem = \"not-a-pem\"\n\n[[routes]]\nname = \"api\"\nupstream = \"http://x\"\n";
+        let config = ztgw_config::Config::from_toml(text).expect("config must parse");
+
+        let err = Authenticator::new(&config.identity).unwrap_err();
+        assert!(
+            err.to_string().contains("invalid public key PEM"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn a_missing_environment_secret_is_reported_by_name() {
+        // The error has to name the variable, or the operator cannot fix it.
+        let err = resolve_secret("env:ZTGW_DEFINITELY_UNSET_VARIABLE").unwrap_err();
+        assert!(
+            err.to_string().contains("ZTGW_DEFINITELY_UNSET_VARIABLE"),
+            "got: {err}"
+        );
+    }
+}
