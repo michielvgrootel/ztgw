@@ -1,0 +1,40 @@
+# Security policy
+
+## Reporting a vulnerability
+
+Email michiel@vangrootel.net. Please do not open a public issue for a
+vulnerability that is not yet patched.
+
+GitHub private vulnerability reporting keeps a report between you and the
+maintainer until it is fixed, which is strictly better than email. It is not
+switched on for this repository at the moment. If the *Security* tab offers
+"Report a vulnerability", use that instead; if it does not, email is the
+reliable channel.
+
+## What makes a report easy to act on
+
+- the affected version or commit;
+- the impact, and what an attacker would need to be able to do to reach it;
+- a minimal reproducing request or configuration;
+- a suggested fix, if you have one.
+
+## Scope
+
+ztgw sits in front of an upstream, so the findings that matter most are the
+ones in the stages a request passes through before it is forwarded:
+
+- **Authentication.** The token is verified on every request, not cached.
+  Anything that lets a request reach authorisation without a verified token is
+  a vulnerability.
+- **Authorisation.** Access is default-deny, and a matching `deny` overrides an
+  `allow` regardless of ordering. A route reachable without a matching `allow`,
+  or a `deny` that ordering can bypass, is a vulnerability.
+- **Header scrubbing.** The upstream must not receive credentials or
+  hop-by-hop headers that were intended for the edge.
+
+Test only against a deployment you own or have explicit permission to test.
+
+## Supported versions
+
+This is a pre-1.0 project. Only the latest commit on `main` is supported, and
+there are no backported fixes for earlier versions.

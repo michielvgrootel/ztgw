@@ -13,7 +13,11 @@ jobs:
     name: fmt, clippy, test, doc
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # v4 runs on Node 20, which GitHub now force-runs on Node 24 and warns
+      # about. v7 is otherwise identical: the action definition differs from v4
+      # only in its `using:` runtime, with the same inputs and defaults, so this
+      # is a runtime bump rather than a behavioural one.
+      - uses: actions/checkout@v7
 
       # Deliberately no toolchain action here. The ubuntu runner already has
       # rustup, and rustup reads rust-toolchain.toml on the first cargo
