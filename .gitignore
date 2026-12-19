@@ -1,0 +1,6 @@
+/target
+
+# ztgw is a binary crate: the lockfile is committed so builds are reproducible.
+# Cargo.lock
+
+*.log

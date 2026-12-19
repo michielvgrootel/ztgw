@@ -1,0 +1,91 @@
+# ztgw — example configuration
+#
+# Copy to ztgw.toml and adjust. A value may be written as `env:VAR` to read it
+# from the environment, which keeps signing keys out of this file.
+#
+# Every section rejects unknown keys, so a typo fails at startup rather than
+# silently doing nothing.
+
+# --- Server -------------------------------------------------------------
+[server]
+# Data plane: the proxy itself.
+bind = "127.0.0.1:8080"
+# Control plane: /healthz and /metrics. Omit to disable.
+admin_bind = "127.0.0.1:9090"
+# Per-request upstream timeout, in seconds.
+request_timeout_secs = 30
+
+# --- Identity -----------------------------------------------------------
+# How inbound identity is established: "jwt" (default) or "disabled".
+[identity]
+mode = "jwt"
+# Exactly one of `secret` (HMAC) or `public_key_pem` (RSA/ECDSA) is required.
+secret = "env:ZTG_JWT_SECRET"
+# algorithms = ["HS256"]
+# issuer = "https://id.example.com"
+# audience = ["ztgw"]
+# header = "authorization"
+# prefix = "Bearer"
+# leeway_secs = 30
+# Claim carrying group membership.
+# groups_claim = "groups"
+#
+# For RS256/ES256 instead of a shared secret:
+# algorithms = ["RS256"]
+# public_key_pem = "env:ZTG_JWT_PUBKEY"
+
+# --- Routes -------------------------------------------------------------
+# The first route whose host and path match wins. A request that matches no
+# route is refused with 404.
+[[routes]]
+name = "api"
+upstream = "http://127.0.0.1:3000"
+# Forward the path unchanged; set true to drop "/api" before forwarding.
+strip_prefix = false
+[routes.match]
+path_prefix = "/api"
+
+[[routes]]
+name = "static"
+upstream = "http://127.0.0.1:4000"
+strip_prefix = true
+[routes.match]
+path_prefix = "/assets"
+host = "ztgw.example.com"
+
+# --- Policies -----------------------------------------------------------
+# Evaluated in order, but any matching `effect = "deny"` always wins.
+# A request that matches no `allow` is DENIED — that is the default-deny rule.
+#
+# An empty `subjects` or `groups` list means "any".
+
+# Everything on /api is allowed for any authenticated caller.
+[[policies]]
+name = "api-any-user"
+route = "api"
+effect = "allow"
+
+# ...except for contractors. Deny is checked before any allow, so ordering
+# here cannot be used to smuggle an exception past a stricter rule.
+[[policies]]
+name = "api-contractor-deny"
+route = "api"
+effect = "deny"
+groups = ["contractors"]
+
+[[policies]]
+name = "api-admin-allow"
+route = "api"
+effect = "allow"
+groups = ["platform-admins"]
+
+# Static assets require a managed, encrypted, MFA-enrolled device.
+[[policies]]
+name = "managed-devices-only"
+route = "static"
+effect = "allow"
+[policies.require]
+managed_device = true
+disk_encrypted = true
+mfa = true
+compliant = true

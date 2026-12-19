@@ -1,0 +1,193 @@
+//! Configuration parsing and validation.
+
+use ztgw::config::Config;
+
+/// A minimal but complete configuration used as a base for mutations.
+fn base() -> String {
+    r#"
+[server]
+bind = "127.0.0.1:8080"
+
+[identity]
+secret = "super-secret-value"
+
+[[routes]]
+name = "api"
+upstream = "http://127.0.0.1:3000"
+[routes.match]
+path_prefix = "/api"
+"#
+    .to_string()
+}
+
+#[test]
+fn parses_a_minimal_valid_config() {
+    let config = Config::from_toml(&base()).expect("base config must parse");
+    assert_eq!(config.routes.len(), 1);
+    assert_eq!(config.routes[0].name, "api");
+    assert_eq!(config.identity.header_name(), "authorization");
+    assert_eq!(config.identity.prefix(), "Bearer");
+    assert_eq!(config.identity.groups_claim(), "groups");
+    assert_eq!(config.identity.leeway_secs(), 30);
+}
+
+#[test]
+fn defaults_algorithm_to_hs256() {
+    let config = Config::from_toml(&base()).unwrap();
+    let algs = config.identity.algorithms().unwrap();
+    assert_eq!(algs, vec![jsonwebtoken::Algorithm::HS256]);
+}
+
+#[test]
+fn rejects_empty_routes() {
+    let err = Config::from_toml("[identity]\nsecret = \"s\"\n").unwrap_err();
+    assert!(err.to_string().contains("at least one"), "got: {err}");
+}
+
+#[test]
+fn rejects_duplicate_route_names() {
+    let text = format!(
+        "{}\n[[routes]]\nname = \"api\"\nupstream = \"http://x\"\n",
+        base()
+    );
+    let err = Config::from_toml(&text).unwrap_err();
+    assert!(
+        err.to_string().contains("duplicate route name"),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn rejects_blank_upstream() {
+    let text = "[identity]\nsecret = \"s\"\n\n[[routes]]\nname = \"api\"\nupstream = \"   \"\n";
+    let err = Config::from_toml(text).unwrap_err();
+    assert!(
+        err.to_string().contains("missing an `upstream`"),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn rejects_path_prefix_without_leading_slash() {
+    let text = "[identity]\nsecret = \"s\"\n\n[[routes]]\nname = \"api\"\n\
+                upstream = \"http://x\"\n[routes.match]\npath_prefix = \"api\"\n";
+    let err = Config::from_toml(text).unwrap_err();
+    assert!(
+        err.to_string().contains("does not start with '/'"),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn rejects_policy_referencing_unknown_route() {
+    let text = format!("{}\n[[policies]]\nname = \"p\"\nroute = \"nope\"\n", base());
+    let err = Config::from_toml(&text).unwrap_err();
+    assert!(err.to_string().contains("unknown route"), "got: {err}");
+}
+
+#[test]
+fn rejects_unknown_top_level_field() {
+    let text = format!("{}\nunexpected = true\n", base());
+    assert!(Config::from_toml(&text).is_err());
+}
+
+#[test]
+fn rejects_unknown_route_field() {
+    let text = format!(
+        "{}\n[[routes]]\nname = \"b\"\nupstream = \"http://x\"\nbogus = 1\n",
+        base()
+    );
+    let err = Config::from_toml(&text).unwrap_err();
+    assert!(err.to_string().contains("bogus"), "got: {err}");
+}
+
+#[test]
+fn jwt_mode_requires_a_key() {
+    // An explicit jwt mode with no key material must be refused, not defaulted.
+    let text =
+        "[identity]\nmode = \"jwt\"\n\n[[routes]]\nname = \"api\"\nupstream = \"http://x\"\n";
+    let err = Config::from_toml(text).unwrap_err();
+    assert!(err.to_string().contains("requires either"), "got: {err}");
+}
+
+#[test]
+fn identity_section_is_mandatory() {
+    let text = "[[routes]]\nname = \"api\"\nupstream = \"http://x\"\n";
+    let err = Config::from_toml(text).unwrap_err();
+    assert!(err.to_string().contains("identity"), "got: {err}");
+}
+
+#[test]
+fn disabled_mode_needs_no_key() {
+    let text =
+        "[identity]\nmode = \"disabled\"\n\n[[routes]]\nname = \"api\"\nupstream = \"http://x\"\n";
+    assert!(Config::from_toml(text).is_ok());
+}
+
+#[test]
+fn rejects_unknown_algorithm() {
+    let text = "[identity]\nsecret = \"s\"\nalgorithms = [\"ROT13\"]\n\n\
+                [[routes]]\nname = \"api\"\nupstream = \"http://x\"\n";
+    let err = Config::from_toml(text).unwrap_err();
+    assert!(err.to_string().contains("unknown algorithm"), "got: {err}");
+}
+
+#[test]
+fn match_route_prefers_the_first_match() {
+    let text = "[identity]\nsecret = \"s\"\n\n\
+                [[routes]]\nname = \"specific\"\nupstream = \"http://a\"\n\
+                [routes.match]\npath_prefix = \"/api/admin\"\n\n\
+                [[routes]]\nname = \"general\"\nupstream = \"http://b\"\n\
+                [routes.match]\npath_prefix = \"/api\"\n";
+    let config = Config::from_toml(text).unwrap();
+
+    assert_eq!(
+        config.match_route(None, "/api/admin/users").unwrap().name,
+        "specific"
+    );
+    assert_eq!(
+        config.match_route(None, "/api/other").unwrap().name,
+        "general"
+    );
+    assert!(config.match_route(None, "/elsewhere").is_none());
+}
+
+#[test]
+fn route_host_matching_ignores_case_and_port() {
+    let text = "[identity]\nsecret = \"s\"\n\n\
+                [[routes]]\nname = \"scoped\"\nupstream = \"http://x\"\n\
+                [routes.match]\nhost = \"Example.COM\"\n";
+    let config = Config::from_toml(text).unwrap();
+    let route = &config.routes[0];
+
+    assert!(route.matches(Some("example.com:8443"), "/"));
+    assert!(route.matches(Some("EXAMPLE.COM"), "/"));
+    // A different host, or no host at all, must not match.
+    assert!(!route.matches(Some("other.com"), "/"));
+    assert!(!route.matches(None, "/"));
+}
+
+#[test]
+fn resolve_secret_reads_the_environment() {
+    // Rust 2024 marks process-global mutation unsafe; tests own the process.
+    unsafe { std::env::set_var("ZTG_TEST_SECRET", "from-env") };
+    assert_eq!(
+        ztgw::config::resolve_secret("env:ZTG_TEST_SECRET").unwrap(),
+        "from-env"
+    );
+    assert!(ztgw::config::resolve_secret("env:ZTG_TEST_SECRET_ABSENT").is_err());
+    // A literal passes through untouched.
+    assert_eq!(ztgw::config::resolve_secret("plain").unwrap(), "plain");
+}
+
+/// The shipped example must stay valid as the schema evolves.
+#[test]
+fn example_config_parses() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ztgw.toml.example");
+    let text = std::fs::read_to_string(&path).expect("example config must exist");
+    // The example reads its secret from the environment, so set it for the parse.
+    unsafe { std::env::set_var("ZTG_JWT_SECRET", "example-secret-value") };
+    let config = Config::from_toml(&text).expect("example config must parse");
+    assert_eq!(config.routes.len(), 2);
+    assert_eq!(config.policies.len(), 4);
+}
