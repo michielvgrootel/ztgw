@@ -7,9 +7,9 @@ use clap::Parser;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
-use ztgw::audit::Auditor;
-use ztgw::config::Config;
-use ztgw::{Error, Result};
+use ztgw_config::Config;
+use ztgw_gateway::audit::Auditor;
+use ztgw_gateway::{Error, Result};
 
 #[derive(Debug, Parser)]
 #[command(name = "ztgw", about = "Zero Trust reverse proxy gateway", version)]
@@ -49,7 +49,7 @@ async fn main() -> ExitCode {
 async fn run(cli: &Cli) -> Result<()> {
     let config = Config::load(&cli.config)?;
     let auditor = Auditor::new(open_audit_log(cli.audit_log.as_deref())?);
-    ztgw::server::serve(config, auditor).await
+    ztgw_gateway::server::serve(config, auditor).await
 }
 
 /// Open the audit log file, or `None` to write to stdout.
@@ -60,8 +60,9 @@ fn open_audit_log(path: Option<&Path>) -> Result<Box<dyn std::io::Write + Send>>
                 .create(true)
                 .append(true)
                 .open(path)
-                .map_err(|e| {
-                    Error::Config(format!("cannot open audit log `{}`: {e}", path.display()))
+                .map_err(|source| Error::AuditLog {
+                    path: path.display().to_string(),
+                    source,
                 })?;
             Ok(Box::new(file))
         }

@@ -1522,7 +1522,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
-name = "ztgw"
+name = "ztgw-config"
+version = "0.1.0"
+dependencies = [
+ "jsonwebtoken",
+ "serde",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
+name = "ztgw-gateway"
 version = "0.1.0"
 dependencies = [
  "bytes",
@@ -1537,7 +1547,29 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
- "toml",
  "tracing",
  "tracing-subscriber",
+ "ztgw-config",
+ "ztgw-identity",
+ "ztgw-policy",
+]
+
+[[package]]
+name = "ztgw-identity"
+version = "0.1.0"
+dependencies = [
+ "http",
+ "jsonwebtoken",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "ztgw-config",
+]
+
+[[package]]
+name = "ztgw-policy"
+version = "0.1.0"
+dependencies = [
+ "ztgw-config",
+ "ztgw-identity",
 ]

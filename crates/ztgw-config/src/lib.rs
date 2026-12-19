@@ -3,13 +3,15 @@
 //! Secrets may be referenced from the environment with an `env:VAR` prefix so
 //! that signing keys never have to live in the configuration file itself.
 
+pub mod error;
+
+pub use error::{Error, Result};
+
 use std::collections::HashSet;
 use std::path::Path;
 use std::str::FromStr;
 
 use serde::Deserialize;
-
-use crate::error::{Error, Result};
 
 /// Top level configuration document.
 #[derive(Debug, Clone, Deserialize)]

@@ -5,21 +5,21 @@ use thiserror::Error;
 /// Errors surfaced by the gateway.
 #[derive(Debug, Error)]
 pub enum Error {
-    /// The TOML configuration file could not be read.
-    #[error("failed to read config `{path}`: {source}")]
-    ConfigRead {
+    /// The configuration could not be loaded or is invalid.
+    #[error(transparent)]
+    Config(#[from] ztgw_config::Error),
+
+    /// A request could not be authenticated.
+    #[error(transparent)]
+    Authentication(#[from] ztgw_identity::Error),
+
+    /// The audit log could not be opened.
+    #[error("cannot open audit log `{path}`: {source}")]
+    AuditLog {
         path: String,
         #[source]
         source: std::io::Error,
     },
-
-    /// The configuration is malformed or semantically invalid.
-    #[error("invalid config: {0}")]
-    Config(String),
-
-    /// A request could not be authenticated.
-    #[error("authentication failed: {0}")]
-    Authentication(String),
 
     /// The request was refused by the policy engine.
     #[error("access denied: {0}")]

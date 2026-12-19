@@ -1,0 +1,13 @@
+[package]
+name = "ztgw-identity"
+description = "Token verification and principal extraction for the ztgw gateway"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+http.workspace = true
+jsonwebtoken.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+ztgw-config.workspace = true

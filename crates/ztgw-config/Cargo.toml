@@ -1,0 +1,11 @@
+[package]
+name = "ztgw-config"
+description = "Configuration loading and validation for the ztgw gateway"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+jsonwebtoken.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true

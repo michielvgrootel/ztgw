@@ -4,8 +4,8 @@ use http::HeaderMap;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde_json::{Value, json};
 
-use ztgw::config::Config;
-use ztgw::identity::Authenticator;
+use ztgw_config::Config;
+use ztgw_identity::Authenticator;
 
 const SECRET: &str = "test-secret-that-is-long-enough";
 

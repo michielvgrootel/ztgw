@@ -7,7 +7,7 @@ use http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use http_body::Body as _;
 use http_body_util::BodyExt;
 
-use ztgw::proxy::{
+use ztgw_gateway::proxy::{
     AUTHORIZATION, FORWARD_GROUPS, FORWARD_POLICY, FORWARD_SUBJECT, HOP_BY_HOP, StaticBody,
     add_forwarded_headers, add_identity_headers, build_upstream_uri, rewrite_path, scrub_headers,
     text_response,

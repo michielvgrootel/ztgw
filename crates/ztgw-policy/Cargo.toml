@@ -1,0 +1,9 @@
+[package]
+name = "ztgw-policy"
+description = "Default-deny authorization engine for the ztgw gateway"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ztgw-config.workspace = true
+ztgw-identity.workspace = true

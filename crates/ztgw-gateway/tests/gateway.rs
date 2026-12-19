@@ -10,10 +10,10 @@ use hyper_util::rt::TokioIo;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde_json::{Value, json};
 
-use ztgw::audit::Auditor;
-use ztgw::config::Config;
-use ztgw::proxy;
-use ztgw::server::Gateway;
+use ztgw_config::Config;
+use ztgw_gateway::audit::Auditor;
+use ztgw_gateway::proxy;
+use ztgw_gateway::server::Gateway;
 
 const SECRET: &str = "e2e-secret-that-is-long-enough";
 

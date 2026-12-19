@@ -1,9 +1,14 @@
-[package]
-name = "ztgw"
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 
-[dependencies]
+# Versions are declared once and inherited by every member. Bump here, not in
+# the individual manifests.
+[workspace.dependencies]
 bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive"] }
 http = "1.5.0"
@@ -21,3 +26,9 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal",
 toml = "1.2.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt", "json"] }
+
+# Internal crates are declared here once, so members inherit both the path and
+# the version. Keeping them in the workspace table stops the versions drifting.
+ztgw-config = { path = "crates/ztgw-config", version = "0.1.0" }
+ztgw-identity = { path = "crates/ztgw-identity", version = "0.1.0" }
+ztgw-policy = { path = "crates/ztgw-policy", version = "0.1.0" }

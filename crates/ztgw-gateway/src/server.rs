@@ -19,12 +19,13 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use tracing::{debug, info, warn};
 
+use ztgw_config::{Config, IdentityMode};
+use ztgw_identity::{Authenticator, DevicePosture, Principal};
+use ztgw_policy::{self as policy, Decision};
+
 use crate::audit::{AuditRecord, Auditor, now_ms};
-use crate::config::{Config, IdentityMode};
 use crate::error::Result;
-use crate::identity::{Authenticator, DevicePosture, Principal};
 use crate::metrics::Metrics;
-use crate::policy::{self, Decision};
 use crate::proxy::{self, GatewayBody};
 
 /// Shared state for every request the gateway handles.

@@ -3,12 +3,15 @@
 //! Every request is verified independently. Nothing is cached between
 //! requests, which is what makes "never trust, always verify" real.
 
+pub mod error;
+
+pub use error::{Error, Result};
+
 use http::HeaderMap;
 use jsonwebtoken::{Algorithm, DecodingKey, TokenData, Validation, decode};
 use serde::Deserialize;
 
-use crate::config::{IdentityConfig, resolve_secret};
-use crate::error::{Error, Result};
+use ztgw_config::{IdentityConfig, resolve_secret};
 
 /// The verified caller behind a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,7 +49,7 @@ pub struct DevicePosture {
 
 impl DevicePosture {
     /// Whether every requested property is present and true.
-    pub fn satisfies(&self, req: &crate::config::PostureRequirement) -> bool {
+    pub fn satisfies(&self, req: &ztgw_config::PostureRequirement) -> bool {
         let ok = |v: Option<bool>| v == Some(true);
         (!req.managed_device || ok(self.managed_device))
             && (!req.disk_encrypted || ok(self.disk_encrypted))

@@ -1,0 +1,6 @@
+[toolchain]
+# Pinned so CI and local builds agree on the edition-2024 features this crate
+# relies on. rustup will install this automatically; without rustup it is inert.
+channel = "1.99.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

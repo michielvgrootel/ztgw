@@ -10,15 +10,19 @@
 //!
 //! Access is default-deny: a request that matches no explicit `allow` rule is
 //! refused, and any matching `deny` rule overrides an `allow`.
+//!
+//! The first three concerns live in their own crates. They are re-exported here
+//! so the gateway still reads as a single coherent API.
 
 pub mod audit;
-pub mod config;
 pub mod error;
-pub mod identity;
 pub mod metrics;
-pub mod policy;
 pub mod proxy;
 pub mod server;
 
-pub use config::Config;
+pub use ztgw_config as config;
+pub use ztgw_identity as identity;
+pub use ztgw_policy as policy;
+
 pub use error::{Error, Result};
+pub use ztgw_config::Config;

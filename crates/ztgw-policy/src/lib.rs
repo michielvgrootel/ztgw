@@ -3,8 +3,8 @@
 //! The engine is **default deny**. An explicit `allow` is required, and any
 //! matching `deny` always wins regardless of ordering.
 
-use crate::config::{PolicyConfig, PolicyEffect};
-use crate::identity::Principal;
+use ztgw_config::{PolicyConfig, PolicyEffect};
+use ztgw_identity::Principal;
 
 /// Why a request was allowed or refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,8 +86,8 @@ fn applies(policy: &PolicyConfig, principal: &Principal, route_name: &str) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{PolicyConfig, PolicyEffect, PostureRequirement};
-    use crate::identity::{DevicePosture, Principal};
+    use ztgw_config::{PolicyConfig, PolicyEffect, PostureRequirement};
+    use ztgw_identity::{DevicePosture, Principal};
 
     fn principal(subject: &str, groups: &[&str]) -> Principal {
         Principal {

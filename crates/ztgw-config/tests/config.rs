@@ -1,6 +1,6 @@
 //! Configuration parsing and validation.
 
-use ztgw::config::Config;
+use ztgw_config::Config;
 
 /// A minimal but complete configuration used as a base for mutations.
 fn base() -> String {
@@ -172,18 +172,19 @@ fn resolve_secret_reads_the_environment() {
     // Rust 2024 marks process-global mutation unsafe; tests own the process.
     unsafe { std::env::set_var("ZTG_TEST_SECRET", "from-env") };
     assert_eq!(
-        ztgw::config::resolve_secret("env:ZTG_TEST_SECRET").unwrap(),
+        ztgw_config::resolve_secret("env:ZTG_TEST_SECRET").unwrap(),
         "from-env"
     );
-    assert!(ztgw::config::resolve_secret("env:ZTG_TEST_SECRET_ABSENT").is_err());
+    assert!(ztgw_config::resolve_secret("env:ZTG_TEST_SECRET_ABSENT").is_err());
     // A literal passes through untouched.
-    assert_eq!(ztgw::config::resolve_secret("plain").unwrap(), "plain");
+    assert_eq!(ztgw_config::resolve_secret("plain").unwrap(), "plain");
 }
 
 /// The shipped example must stay valid as the schema evolves.
 #[test]
 fn example_config_parses() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ztgw.toml.example");
+    // The example lives at the workspace root, two levels above this crate.
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ztgw.toml.example");
     let text = std::fs::read_to_string(&path).expect("example config must exist");
     // The example reads its secret from the environment, so set it for the parse.
     unsafe { std::env::set_var("ZTG_JWT_SECRET", "example-secret-value") };

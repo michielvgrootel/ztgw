@@ -235,15 +235,33 @@ curl -i -H "authorization: Bearer $TOKEN" http://127.0.0.1:8080/nowhere       # 
 
 ## Development
 
+The workspace is split into four crates, each depending only on the ones to its
+left, so a change to routing cannot force a recompile of the policy engine:
+
+```
+ztgw-config  ->  ztgw-identity  ->  ztgw-policy  ->  ztgw-gateway
+```
+
+| Crate | Responsibility |
+| --- | --- |
+| `ztgw-config` | TOML schema, loading, validation, `env:VAR` resolution |
+| `ztgw-identity` | JWT verification, `Principal` and `DevicePosture` extraction |
+| `ztgw-policy` | The default-deny authorization engine |
+| `ztgw-gateway` | Routing, the data/admin planes, proxying, audit, metrics |
+
+`ztgw-gateway` re-exports the other three as modules (`ztgw_gateway::config`,
+`::identity`, `::policy`), so downstream code that only depends on the gateway
+does not need to name the sub-crates directly.
+
 ```sh
 cargo test                                  # 59 tests: unit, integration, e2e
 cargo clippy --all-targets -- -D warnings   # must stay clean
 cargo fmt
 ```
 
-The end-to-end suite in `tests/gateway.rs` runs a real hyper upstream on
-`127.0.0.1:0` and drives `Gateway::handle` directly, so it exercises the full
-route → authenticate → authorize → scrub → proxy path in-process.
+The end-to-end suite in `crates/ztgw-gateway/tests/gateway.rs` runs a real hyper
+upstream on `127.0.0.1:0` and drives `Gateway::handle` directly, so it exercises
+the full route → authenticate → authorize → scrub → proxy path in-process.
 
 ## Limitations
 
