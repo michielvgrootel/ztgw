@@ -5,6 +5,8 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+repository = "https://github.com/michielvgrootel/ztgw"
 
 # Versions are declared once and inherited by every member. Bump here, not in
 # the individual manifests.

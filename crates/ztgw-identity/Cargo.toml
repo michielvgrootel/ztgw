@@ -3,6 +3,8 @@ name = "ztgw-identity"
 description = "Token verification and principal extraction for the ztgw gateway"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 http.workspace = true

@@ -3,6 +3,8 @@ name = "ztgw-config"
 description = "Configuration loading and validation for the ztgw gateway"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 jsonwebtoken.workspace = true

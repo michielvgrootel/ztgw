@@ -1,5 +1,8 @@
 # ztgw
 
+[![CI](https://github.com/michielvgrootel/ztgw/actions/workflows/ci.yml/badge.svg)](https://github.com/michielvgrootel/ztgw/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 A Zero Trust reverse proxy: every request is routed, authenticated, authorized,
 audited, and only then forwarded. Access is **default-deny** — a request that
 matches no explicit `allow` rule is refused.
