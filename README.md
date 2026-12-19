@@ -122,6 +122,8 @@ unchanged rather than being mangled into `/`.
 
 > **TOML gotcha:** `upstream` and `strip_prefix` are fields of the route, so
 > they must appear **before** the `[routes.match]` sub-table header — otherwise
+> they land inside the sub-table and the route fails to parse.
+
 ### `[[policies]]`
 
 | Key | Default | Meaning |
@@ -192,7 +194,20 @@ curl http://127.0.0.1:9090/healthz   # ok
 curl http://127.0.0.1:9090/metrics
 ```
 
+```text
+ztgw_requests_total 6
+ztgw_allowed_total 1
+ztgw_denied_total 2
+ztgw_auth_failed_total 2
+ztgw_no_route_total 1
+ztgw_upstream_errors_total 0
 ```
+
+`ztgw_requests_total` counts requests that reached the data plane; the admin
+plane is not counted.
+
+> **Bind `admin_bind` to a private interface.** It is unauthenticated.
+
 ## Audit trail
 
 One JSON line per request, written to stdout or `--audit-log`:
@@ -285,17 +300,22 @@ CI runs the same four commands on every push, using the toolchain pinned in
 
 ## License
 
-TBD.
-ztgw_requests_total 6
-ztgw_allowed_total 1
-ztgw_denied_total 2
-ztgw_auth_failed_total 2
-ztgw_no_route_total 1
-ztgw_upstream_errors_total 0
-```
+MIT — see [LICENSE](LICENSE).
 
-`ztgw_requests_total` counts requests that reached the data plane; the admin
-plane is not counted.
+## Supply chain
 
-> **Bind `admin_bind` to a private interface.** It is unauthenticated.
-> they land inside the sub-table and the route fails to parse.
+The build is gated, not just checked:
+
+| Gate | What it enforces |
+| --- | --- |
+| `cargo fmt --check` | Formatting |
+| `cargo clippy -D warnings` | Plus `unwrap_used`, `expect_used`, `panic`, `indexing_slicing` in shipped code |
+| `cargo test --locked` | 78 tests; `--locked` fails if `Cargo.lock` drifted |
+| `cargo doc -D warnings` | Broken intra-doc links |
+| `cargo deny check` | Advisories, licences, banned crates, sources |
+| `cargo audit` | RustSec advisories against the locked tree |
+| gitleaks | Secrets across full history |
+
+`unsafe_code` is denied workspace-wide, so first-party code cannot contain an
+`unsafe` block. The rationale and the two violations it surfaced are recorded
+in [ADR 0003](docs/adr/0003-memory-safety-and-restriction-lints.md).

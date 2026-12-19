@@ -1,5 +1,15 @@
 //! End-to-end tests: a real upstream behind a real gateway.
 
+// Tests unwrap freely: a broken fixture should fail loudly with the clearest
+// possible message. The workspace restriction lints keep panics out of
+// *shipped* code, where an `unwrap` on attacker input is a denial of service.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
 use bytes::Bytes;
 use http::{Request, Response, StatusCode, header::CONTENT_TYPE};
 use http_body_util::{BodyExt, Full};

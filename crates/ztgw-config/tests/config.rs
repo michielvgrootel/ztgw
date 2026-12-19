@@ -1,5 +1,19 @@
 //! Configuration parsing and validation.
 
+// Tests unwrap freely: a broken fixture should fail loudly with the clearest
+// possible message. The workspace restriction lints keep panics out of
+// *shipped* code, where an `unwrap` on attacker input is a denial of service.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+// `std::env::set_var` is `unsafe` in edition 2024 because it races with other
+// threads. A test process owns its environment and runs these serially, so
+// this is the one place `unsafe` is acceptable. Production code forbids it.
+#![allow(unsafe_code)]
+
 use ztgw_config::Config;
 
 /// A minimal but complete configuration used as a base for mutations.

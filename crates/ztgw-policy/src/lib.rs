@@ -3,6 +3,19 @@
 //! The engine is **default deny**. An explicit `allow` is required, and any
 //! matching `deny` always wins regardless of ordering.
 
+// Unit tests may unwrap freely: a broken fixture should fail loudly with the
+// clearest possible message. The workspace restriction lints exist to keep
+// panics out of *shipped* code, where they are remotely reachable.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
+)]
+
 use ztgw_config::{PolicyConfig, PolicyEffect};
 use ztgw_identity::Principal;
 

@@ -315,10 +315,15 @@ fn host_eq(a: &str, b: &str) -> bool {
 }
 
 /// Remove the port from a `Host` header value, handling IPv6 literals.
+///
+/// Slices go through `get` and `split_once` rather than index ranges: an
+/// out-of-band offset then yields `None` instead of panicking on attacker
+/// controlled input.
 fn strip_port(host: &str) -> &str {
     if host.starts_with('[') {
+        // Keep the bracketed literal intact; any port follows the `]`.
         return match host.find(']') {
-            Some(end) => &host[..end + 1],
+            Some(end) => host.get(..end + 1).unwrap_or(host),
             None => host,
         };
     }
@@ -326,8 +331,8 @@ fn strip_port(host: &str) -> &str {
     if host.matches(':').count() > 1 {
         return host;
     }
-    match host.find(':') {
-        Some(idx) => &host[..idx],
+    match host.split_once(':') {
+        Some((head, _)) => head,
         None => host,
     }
 }

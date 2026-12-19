@@ -8,6 +8,23 @@ edition = "2024"
 license = "MIT"
 repository = "https://github.com/michielvgrootel/ztgw"
 
+# Lints are declared once here and inherited by every member through
+# `[lints] workspace = true`, so a new crate cannot opt out by forgetting.
+[workspace.lints.rust]
+# `unsafe` in first-party code is a review failure, not a style preference.
+# This is an internet-facing proxy: a single `unsafe` block would put the
+# memory-safety argument for the entire codebase in question.
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+# In a proxy, an `unwrap` on attacker-influenced input is a remotely reachable
+# panic, and a panic in the data plane is a denial of service. The restriction
+# lints make that a build failure rather than a matter of taste.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+
 # Versions are declared once and inherited by every member. Bump here, not in
 # the individual manifests.
 [workspace.dependencies]

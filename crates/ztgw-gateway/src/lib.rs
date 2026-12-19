@@ -14,6 +14,19 @@
 //! The first three concerns live in their own crates. They are re-exported here
 //! so the gateway still reads as a single coherent API.
 
+// Unit tests may unwrap freely: a broken fixture should fail loudly with the
+// clearest possible message. The workspace restriction lints exist to keep
+// panics out of *shipped* code, where they are remotely reachable.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
+)]
+
 pub mod audit;
 pub mod error;
 pub mod metrics;

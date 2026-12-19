@@ -31,14 +31,56 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
 
+      # `--locked` makes the build fail if Cargo.lock is out of date rather
+      # than silently updating it, so a dependency change cannot arrive through
+      # a merge that nobody reviewed.
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       # Broken intra-doc links fail the build rather than rendering silently.
       - name: Docs
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --workspace --no-deps
+        run: cargo doc --workspace --no-deps --locked
+
+  # Kept separate from `check` so a dependency problem is visible as its own
+  # red X rather than buried in a long job name.
+  supply-chain:
+    name: cargo-deny and cargo-audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Installed from source rather than via a prebuilt action so the versions
+      # come from crates.io and land in the same cache as everything else.
+      - name: Install tools
+        run: |
+          cargo install cargo-deny --locked
+          cargo install cargo-audit --locked
+
+      # Advisories, licences, banned crates (OpenSSL bindings) and sources.
+      - name: Deny
+        run: cargo deny check
+
+      # RustSec advisory database against the locked dependency tree.
+      - name: Audit
+        run: cargo audit
+
+  # Full history is needed: gitleaks scans commits, not just the working tree,
+  # so a secret removed in a later commit is still caught.
+  secrets:
+    name: Secret scanning
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

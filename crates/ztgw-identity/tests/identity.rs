@@ -1,5 +1,15 @@
 //! JWT verification and principal extraction.
 
+// Tests unwrap freely: a broken fixture should fail loudly with the clearest
+// possible message. The workspace restriction lints keep panics out of
+// *shipped* code, where an `unwrap` on attacker input is a denial of service.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
 use http::HeaderMap;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde_json::{Value, json};

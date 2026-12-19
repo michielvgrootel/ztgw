@@ -1,0 +1,37 @@
+# CODEOWNERS
+#
+# The plan requires two reviewers on identity, policy and signing code, one of
+# them the security champion. GitHub needs at least one owner per rule, and a
+# pull request cannot be blocked by its own author — so until a second
+# maintainer exists, these paths route to @michielvgrootel and the "two
+# reviewers" rule is enforced by convention rather than by the platform.
+#
+# Add the security champion as a second owner on the auth-sensitive paths
+# below as soon as there is someone to add; that is what turns this from a
+# notification list into an actual gate.
+
+# Everything.
+* @michielvgrootel
+
+# Identity, policy and signing. The highest-consequence code in the repo: a
+# bug here is an authentication or authorisation bypass, not a rendering bug.
+/crates/ztgw-identity/ @michielvgrootel
+/crates/ztgw-policy/   @michielvgrootel
+
+# Configuration parsing. A bad validation rule here can silently widen what
+# the gateway will accept.
+/crates/ztgw-config/   @michielvgrootel
+
+# The data plane.
+/crates/ztgw-gateway/  @michielvgrootel
+
+# Anything that changes what CI enforces, or what the build is allowed to
+# depend on. Weakening a gate should be as visible as tightening one.
+/.github/              @michielvgrootel
+/deny.toml             @michielvgrootel
+/Cargo.toml            @michielvgrootel
+/Cargo.lock            @michielvgrootel
+/rust-toolchain.toml   @michielvgrootel
+
+# Vulnerability handling.
+/SECURITY.md           @michielvgrootel

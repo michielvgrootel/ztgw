@@ -3,6 +3,19 @@
 //! Every request is verified independently. Nothing is cached between
 //! requests, which is what makes "never trust, always verify" real.
 
+// Unit tests may unwrap freely: a broken fixture should fail loudly with the
+// clearest possible message. The workspace restriction lints exist to keep
+// panics out of *shipped* code, where they are remotely reachable.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
+)]
+
 pub mod error;
 
 pub use error::{Error, Result};
@@ -110,7 +123,16 @@ impl Authenticator {
 
         // Only the algorithms actually configured may be used, which prevents
         // an attacker from downgrading to a weaker scheme.
-        let mut validation = Validation::new(algorithms[0]);
+        //
+        // `algorithms()` never returns an empty list, but reading the primary
+        // through `first` means a future change there fails closed instead of
+        // panicking at startup.
+        let Some(&primary) = algorithms.first() else {
+            return Err(Error::Config(
+                "at least one signing algorithm is required".to_string(),
+            ));
+        };
+        let mut validation = Validation::new(primary);
         validation.algorithms = algorithms.clone();
         validation.leeway = cfg.leeway_secs();
         validation.required_spec_claims = ["exp"].iter().map(|s| s.to_string()).collect();

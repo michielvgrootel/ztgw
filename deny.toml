@@ -1,0 +1,88 @@
+# cargo-deny configuration.
+#
+# Runs in CI on every build. The point is that a dependency cannot quietly
+# pull in a C crypto stack, a copyleft licence, or a known vulnerability
+# without that decision being made deliberately and reviewed here.
+#
+# Regenerate the licence list after a dependency change with:
+#   cargo deny list
+
+[advisories]
+version = 2
+# A known vulnerability anywhere in the tree fails the build. Nothing is
+# waived today; if an advisory ever needs ignoring it goes in `ignore` with an
+# expiry, so it cannot quietly become permanent.
+ignore = []
+# An ignore entry that stops matching is stale and should be removed rather
+# than left to silently mask a future advisory.
+unused-ignored-advisory = "deny"
+
+[licenses]
+version = 2
+# Deliberately minimal: only the licences actually present in the tree today.
+#
+# This is not an oversight. A long pre-approved list makes cargo-deny warn on
+# every unused entry, and a check that emits warnings trains people to ignore
+# it. When a new dependency arrives with a new licence, the build fails here
+# and the licence gets added on purpose — which is the whole point of the gate.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Unlicense",
+]
+# Confidences below this are not trusted enough to satisfy the check.
+confidence-threshold = 0.8
+
+[[licenses.exceptions]]
+# Transitive via `getrandom`, and only compiled for EFI targets, so it never
+# reaches a Linux or macOS release binary. Allowlisted so a version bump does
+# not break CI on a crate we do not ship.
+name = "r-efi"
+allow = ["LGPL-2.1-or-later"]
+
+[[licenses.exceptions]]
+# `fiat-crypto` generates constant-time arithmetic. BSD-1-Clause is permissive
+# but rare enough that cargo-deny does not infer it confidently.
+name = "fiat-crypto"
+allow = ["BSD-1-Clause"]
+
+[bans]
+# Two versions of one crate usually means two copies in the binary, and in a
+# crypto stack that is worth noticing. Warnings only, so a routine bump does
+# not block an unrelated merge.
+multiple-versions = "warn"
+# A wildcard version in a manifest defeats the whole point of a lockfile.
+wildcards = "deny"
+highlight = "all"
+
+# The gateway is internet-facing and must stay memory-safe by construction.
+# Anything that drags in OpenSSL puts C code in that process and voids the
+# rustls argument in the design.
+# Banned individually rather than as `openssl` with a `wrappers` list: the
+# wrapper attribute only reports crates pulled in transitively, and banning
+# `openssl-sys` directly catches it however it arrives.
+deny = [
+    { crate = "openssl" },
+    { crate = "openssl-sys" },
+    { crate = "native-tls" },
+    { crate = "openssl-probe" },
+    { crate = "hyper-tls" },
+    { crate = "tokio-openssl" },
+    { crate = "schannel" },
+]
+
+# Duplicate copies of these would mean two independent RNGs or two crypto
+# backends in one process.
+skip = []
+skip-tree = []
+
+[sources]
+# Dependencies come from crates.io only. A git or path dependency that is not
+# declared here would let an unreviewed crate into the build.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

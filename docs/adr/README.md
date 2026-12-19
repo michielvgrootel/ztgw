@@ -1,0 +1,19 @@
+# Architecture decision records
+
+Each record captures one decision that would be expensive to reverse, the
+reasoning behind it, and what it cost. They are written once and not edited
+afterwards; a decision that changes gets a new record that supersedes the old.
+
+| # | Decision | Status |
+| --- | --- | --- |
+| [0001](0001-hyper-over-pingora.md) | hyper and hyper-util for the HTTP stack, not Pingora | Accepted |
+| [0002](0002-default-deny-authorization.md) | Authorization denies by default; `deny` always beats `allow` | Accepted |
+| [0003](0003-memory-safety-and-restriction-lints.md) | No `unsafe` in first-party code, enforced by lint | Accepted |
+| [0004](0004-configuration-and-secret-handling.md) | Strict config parsing, secrets referenced by environment | Accepted |
+
+## Writing a new record
+
+Copy the shape of the existing ones: **Context**, **Decision**,
+**Consequences**, and — where the code does not yet reflect the decision —
+an explicit **Current implementation** note saying so. A record that implies
+something is built when it is not is worse than no record.
