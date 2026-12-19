@@ -299,4 +299,45 @@ mod tests {
             "every index must be in range"
         );
     }
+
+    #[test]
+    fn an_ipv6_client_is_limited_exactly_like_an_ipv4_one() {
+        // The key is an `IpAddr`, so nothing in the bucket distinguishes v6
+        // from v4. That is the point: a gateway on an IPv6-only network would
+        // otherwise be unthrottled, and rate limiting would be a feature that
+        // works for half the internet.
+        let limiter = RateLimiter::new(&config(2, 60));
+        let now = Instant::now();
+        let v6: IpAddr = "2001:db8::1".parse().expect("a valid v6 address");
+
+        assert!(limiter.allow_at(v6, now));
+        assert!(limiter.allow_at(v6, now));
+        assert!(!limiter.allow_at(v6, now), "a v6 client is limited too");
+
+        // A different v6 address gets its own bucket.
+        let other: IpAddr = "2001:db8::2".parse().expect("a valid v6 address");
+        assert!(limiter.allow_at(other, now));
+
+        // And an IPv4 client is untouched by either flood.
+        assert!(limiter.allow_at(IP, now));
+    }
+
+    #[test]
+    fn ipv6_clients_spread_across_the_shards() {
+        // `shard_index` hashes the whole `IpAddr`. If v6 addresses all landed
+        // in one shard they would serialise behind a single lock, and that one
+        // shard would sweep far more often than the rest.
+        let mut shards = std::collections::HashSet::new();
+        for i in 0..64u16 {
+            let ip: IpAddr = format!("2001:db8::{i}")
+                .parse()
+                .expect("a valid v6 address");
+            shards.insert(RateLimiter::shard_index(&ip));
+        }
+        assert!(shards.len() > 1, "v6 addresses should spread too");
+        assert!(
+            shards.iter().all(|&s| s < SHARDS),
+            "every index must be in range"
+        );
+    }
 }

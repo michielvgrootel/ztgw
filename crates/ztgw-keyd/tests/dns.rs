@@ -120,6 +120,43 @@ async fn a_failing_hook_reports_what_it_said() {
 }
 
 #[tokio::test]
+async fn a_noisy_hook_cannot_bloat_the_error_message() {
+    // The bound exists because a hook is arbitrary operator code: one that
+    // dumps a whole API response, or prints a diagnostic in a loop, would
+    // otherwise put megabytes into the log for every failed issuance.
+    let dir = scratch("hook-noisy");
+    // Far beyond the 512-character limit, with a marker at each end so the
+    // test can tell which half survived.
+    let noise = "x".repeat(4_000);
+    let program = script(
+        &dir,
+        "hook.sh",
+        &format!("echo HEAD-MARKER >&2\necho '{noise}' >&2\necho TAIL-MARKER >&2\nexit 1\n"),
+    );
+
+    let err = CommandProvider::new(program)
+        .upsert_txt("_acme-challenge.example.com", "v")
+        .await
+        .expect_err("a failing hook must not look like success");
+
+    let message = err.to_string();
+    // The head survives, so the operator still sees what went wrong.
+    assert!(message.contains("HEAD-MARKER"), "{message}");
+    // The tail is gone. This is the assertion that matters: without it the
+    // limit could be decorative and the test would still pass.
+    assert!(
+        !message.contains("TAIL-MARKER"),
+        "output past the limit must be dropped, not merely wrapped"
+    );
+    // And the message stays small however much the hook emitted.
+    assert!(
+        message.len() < 1_024,
+        "the message must stay bounded, got {} bytes",
+        message.len()
+    );
+}
+
+#[tokio::test]
 async fn a_missing_hook_is_an_error_rather_than_a_panic() {
     let dir = scratch("hook-missing");
     let err = CommandProvider::new(dir.join("no-such-hook"))
