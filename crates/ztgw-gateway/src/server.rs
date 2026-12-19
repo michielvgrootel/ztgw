@@ -27,6 +27,7 @@ use crate::audit::{AuditRecord, Auditor, now_ms};
 use crate::error::Result;
 use crate::metrics::Metrics;
 use crate::proxy::{self, GatewayBody};
+use crate::tls;
 
 /// Shared state for every request the gateway handles.
 pub struct Gateway {
@@ -275,6 +276,12 @@ impl Gateway {
     }
 }
 
+/// How often the certificate directory is re-read, in seconds.
+///
+/// Frequent enough that a renewal is picked up promptly, infrequent enough to
+/// be free. `ztgw-keyd` renews well before expiry, so this is a backstop.
+const RELOAD_INTERVAL_SECS: u64 = 300;
+
 /// Serve the data plane and, if configured, the admin plane.
 ///
 /// Returns once a shutdown signal arrives. In-flight connections are abandoned
@@ -283,11 +290,51 @@ impl Gateway {
 pub async fn serve(config: Config, auditor: Auditor) -> Result<()> {
     let gateway = Arc::new(Gateway::new(config, auditor)?);
 
+    // TLS is optional. Without a `[server.tls]` block the data plane speaks
+    // plain HTTP exactly as before, so existing deployments are unaffected.
+    let tls = match gateway.config.server.tls.clone() {
+        Some(tls) => Some(Arc::new(tls::TlsTerminator::new(&tls)?)),
+        None => None,
+    };
+    if let Some(tls) = &tls {
+        info!(cert_dir = %tls.cert_dir().display(), "TLS enabled");
+        tls.clone().spawn_reload_task(RELOAD_INTERVAL_SECS);
+    }
+
     let bind = gateway.config.server.bind.clone();
     let listener = tokio::net::TcpListener::bind(&bind).await?;
-    info!(%bind, "data plane listening");
+    info!(%bind, tls = tls.is_some(), "data plane listening");
 
-    let mut tasks = vec![tokio::spawn(run_data(gateway.clone(), listener))];
+    let mut tasks = vec![tokio::spawn(run_data(
+        gateway.clone(),
+        listener,
+        tls.clone(),
+    ))];
+
+    // A plain-HTTP listener that redirects to HTTPS. It also has to exist for
+    // Let's Encrypt HTTP-01 validation, which reaches port 80.
+    if let (Some(tls_config), Some(redirect_bind)) = (
+        gateway.config.server.tls.as_ref(),
+        gateway
+            .config
+            .server
+            .tls
+            .as_ref()
+            .and_then(|t| t.redirect_bind.as_ref()),
+    ) {
+        let redirect_bind = redirect_bind.clone();
+        let redirect_listener = tokio::net::TcpListener::bind(&redirect_bind).await?;
+        let challenge_dir = std::path::PathBuf::from(&tls_config.challenge_dir);
+        info!(%redirect_bind, "HTTP redirect listener started");
+        tasks.push(tokio::spawn(async move {
+            if let Err(e) = run_redirect(redirect_listener, challenge_dir).await {
+                warn!(error = %e, "redirect listener failed");
+            }
+            // The other tasks yield `Result<()>`; keep the vector
+            // homogeneous so a failure here is still observable.
+            Ok::<_, crate::error::Error>(())
+        }));
+    }
 
     if let Some(admin_bind) = gateway.config.server.admin_bind.clone() {
         let admin_listener = tokio::net::TcpListener::bind(&admin_bind).await?;
@@ -305,23 +352,90 @@ pub async fn serve(config: Config, auditor: Auditor) -> Result<()> {
 }
 
 /// Accept data plane connections until the listener fails.
-async fn run_data(gateway: Arc<Gateway>, listener: tokio::net::TcpListener) -> Result<()> {
+///
+/// When `tls` is present every accepted connection is wrapped in a TLS
+/// acceptor before being handed to hyper.
+async fn run_data(
+    gateway: Arc<Gateway>,
+    listener: tokio::net::TcpListener,
+    tls: Option<Arc<tls::TlsTerminator>>,
+) -> Result<()> {
     loop {
         let (stream, peer) = listener.accept().await?;
-        let gateway = gateway.clone();
+        let gateway = Arc::clone(&gateway);
+        match tls.clone() {
+            Some(tls) => {
+                tokio::spawn(async move {
+                    // A failed handshake is logged and the connection dropped.
+                    // It is not an error worth retrying: the client either
+                    // cannot validate us or is not speaking TLS at all.
+                    match tls.accept(stream).await {
+                        Ok(tls_stream) => {
+                            serve_conn(
+                                gateway,
+                                Some(peer),
+                                hyper_util::rt::TokioIo::new(tls_stream),
+                            )
+                            .await;
+                        }
+                        Err(e) => debug!(error = %e, "TLS handshake failed"),
+                    }
+                });
+            }
+            None => {
+                tokio::spawn(async move {
+                    serve_conn(gateway, Some(peer), hyper_util::rt::TokioIo::new(stream)).await;
+                });
+            }
+        }
+    }
+}
+
+/// Serve HTTP over one already-upgraded connection.
+///
+/// Generic over the IO so the same routing, authentication and policy path
+/// runs whether the connection arrived in plain or encrypted.
+async fn serve_conn<IO>(
+    gateway: Arc<Gateway>,
+    peer: Option<std::net::SocketAddr>,
+    io: hyper_util::rt::TokioIo<IO>,
+) where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
+    let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+    let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+        let gateway = Arc::clone(&gateway);
+        async move {
+            let (parts, body) = req.into_parts();
+            let req = Request::from_parts(parts, body.boxed());
+            Ok::<_, Infallible>(gateway.handle(req, peer).await)
+        }
+    });
+    if let Err(e) = builder.serve_connection(io, service).await {
+        debug!(error = %e, "data plane connection error");
+    }
+}
+
+/// Serve the plain-HTTP redirect listener.
+///
+/// ACME challenges are answered from disk; everything else is redirected to
+/// HTTPS. The gateway does not route or authenticate on this listener.
+async fn run_redirect(
+    listener: tokio::net::TcpListener,
+    challenge_dir: std::path::PathBuf,
+) -> Result<()> {
+    loop {
+        let (stream, _peer) = listener.accept().await?;
+        let dir = challenge_dir.clone();
         tokio::spawn(async move {
             let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
             let service = hyper::service::service_fn(move |req: Request<Incoming>| {
-                let gateway = gateway.clone();
-                async move {
-                    let (parts, body) = req.into_parts();
-                    let req = Request::from_parts(parts, body.boxed());
-                    Ok::<_, Infallible>(gateway.handle(req, Some(peer)).await)
-                }
+                let dir = dir.clone();
+                async move { Ok::<_, Infallible>(tls::redirect_response(&req, &dir)) }
             });
             let io = hyper_util::rt::TokioIo::new(stream);
             if let Err(e) = builder.serve_connection(io, service).await {
-                debug!(error = %e, "data plane connection error");
+                debug!(error = %e, "redirect connection error");
             }
         });
     }

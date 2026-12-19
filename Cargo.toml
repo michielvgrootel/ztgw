@@ -35,12 +35,28 @@ http-body = "1.1.0"
 http-body-util = "0.1.5"
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["http1", "client-legacy", "server-auto", "tokio"] }
+# TLS. `aws_lc_rs` is the same provider instant-acme uses, so the two share one
+# crypto backend rather than pulling in two.
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
+# PEM parsing comes from rustls-pki-types directly. The separate
+# `rustls-pemfile` crate is archived and carries RUSTSEC-2025-0134.
+rustls-pki-types = { version = "1.16", features = ["alloc", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "aws_lc_rs", "logging"] }
+# ACME (RFC 8555) client used by ztgw-keyd. Default features are kept; see the
+# note in deny.toml about the platform TLS crates this pulls in transitively.
+instant-acme = "0.8.6"
+# CSR generation for ACME finalisation. `aws_lc_rs` replaces the default `ring`
+# so only one crypto backend is compiled into the keyd binary.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 # `rust_crypto` selects a pure-Rust CryptoProvider; jsonwebtoken 12 panics at
 # runtime without one. Swap for `aws_lc_rs` if you need OpenSSL-grade speed.
 jsonwebtoken = { version = "12.0.0", features = ["rust_crypto"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2.0.21"
+# Reading SANs out of a certificate so SNI mapping is authoritative rather than
+# inferred from filenames.
+x509-parser = { version = "0.18", default-features = false }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal", "net", "io-util", "time", "sync"] }
 toml = "1.2.3"
 tracing = "0.1.44"
@@ -51,3 +67,4 @@ tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt", "jso
 ztgw-config = { path = "crates/ztgw-config", version = "0.1.0" }
 ztgw-identity = { path = "crates/ztgw-identity", version = "0.1.0" }
 ztgw-policy = { path = "crates/ztgw-policy", version = "0.1.0" }
+ztgw-tls = { path = "crates/ztgw-tls", version = "0.1.0" }

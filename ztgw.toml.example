@@ -15,6 +15,30 @@ admin_bind = "127.0.0.1:9090"
 # Per-request upstream timeout, in seconds.
 request_timeout_secs = 30
 
+# --- TLS ----------------------------------------------------------------
+# Optional. Omit this section entirely and the data plane serves plain HTTP,
+# exactly as before.
+#
+# Certificates are read from a directory written by `ztgw-keyd`, the process
+# that talks to the CA. The gateway itself never holds an ACME account key or
+# DNS credentials, so compromising it does not compromise your CA account.
+#
+# Files are paired by stem: `app.pem` is the chain, `app.key` the private key.
+# Which hostnames a certificate covers is read from its own subject alternative
+# names, so the SNI mapping is what the CA actually issued rather than what a
+# filename claims. The first certificate loaded (alphabetically) answers
+# connections that send no SNI.
+#
+# Certificates are re-read every five minutes, so a renewal by `ztgw-keyd`
+# takes effect without a restart.
+[server.tls]
+cert_dir = "/etc/ztgw/certs"
+# Plain-HTTP listener that redirects to HTTPS. Let's Encrypt HTTP-01 validation
+# reaches port 80, so this must exist for issuance to succeed.
+redirect_bind = "0.0.0.0:80"
+# Where `ztgw-keyd` writes challenge tokens for the gateway to serve.
+challenge_dir = "/run/ztgw/acme-challenge"
+
 # --- Identity -----------------------------------------------------------
 # How inbound identity is established: "jwt" (default) or "disabled".
 [identity]

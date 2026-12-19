@@ -10,6 +10,7 @@ afterwards; a decision that changes gets a new record that supersedes the old.
 | [0002](0002-default-deny-authorization.md) | Authorization denies by default; `deny` always beats `allow` | Accepted |
 | [0003](0003-memory-safety-and-restriction-lints.md) | No `unsafe` in first-party code, enforced by lint | Accepted |
 | [0004](0004-configuration-and-secret-handling.md) | Strict config parsing, secrets referenced by environment | Accepted |
+| [0005](0005-certificate-handoff-through-a-directory.md) | Certificates reach the gateway through a directory, not gRPC | Accepted |
 
 ## Writing a new record
 

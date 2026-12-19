@@ -1,0 +1,33 @@
+[package]
+name = "ztgw-keyd"
+description = "ACME certificate authority client for the ztgw gateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "ztgw-keyd"
+path = "src/main.rs"
+
+[lib]
+name = "ztgw_keyd"
+path = "src/lib.rs"
+
+[dependencies]
+clap.workspace = true
+instant-acme.workspace = true
+rcgen.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+ztgw-tls.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true

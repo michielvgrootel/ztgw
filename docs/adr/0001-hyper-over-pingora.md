@@ -38,7 +38,21 @@ body streaming — that Pingora would provide.
 
 ## Current implementation
 
-`hyper` 1.x and `hyper-util` are the HTTP stack in `ztgw-gateway`. TLS is
-**not** yet wired up: the listener currently serves plain HTTP on a loopback
-address, and `rustls` is not yet a dependency. The decision above governs what
-the TLS layer will be built on when it lands.
+`hyper` 1.x and `hyper-util` are the HTTP stack in `ztgw-gateway`. TLS is built
+on `rustls` 0.23 with the `aws_lc_rs` provider, reached through `tokio-rustls`,
+as decided above.
+
+The data plane serves HTTPS when a `[server.tls]` block is present and plain
+HTTP when it is not, so the decision is additive rather than a break. Certificates
+are selected per `ClientHello` by an implementation of `ResolvesServerCert` that
+matches on SNI, reading the names from each certificate's own subject alternative
+names rather than from filenames.
+
+Issuance lives in `ztgw-keyd`, a separate binary, for the reason given in the
+"split by blast radius" principle: the internet-facing process must not hold ACME
+or DNS credentials. The two communicate through a certificate directory, not the
+gRPC channel sketched above, because that channel does not exist yet — see
+ADR 0005.
+
+ALPN advertises `h2` and `http/1.1`. Rate limiting is still hand-rolled and not
+yet implemented.

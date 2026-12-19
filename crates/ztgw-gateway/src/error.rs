@@ -29,6 +29,10 @@ pub enum Error {
     #[error("upstream error: {0}")]
     Upstream(String),
 
+    /// TLS material could not be loaded.
+    #[error(transparent)]
+    Tls(#[from] ztgw_tls::Error),
+
     /// Underlying IO failure.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),

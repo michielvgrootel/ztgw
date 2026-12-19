@@ -206,3 +206,55 @@ fn example_config_parses() {
     assert_eq!(config.routes.len(), 2);
     assert_eq!(config.policies.len(), 4);
 }
+
+#[test]
+fn tls_is_optional_and_defaults_to_plain_http() {
+    // Omitting the section must leave the gateway speaking plain HTTP, so
+    // existing deployments are unaffected by the feature.
+    let text =
+        "[identity]\nmode = \"disabled\"\n\n[[routes]]\nname = \"api\"\nupstream = \"http://x\"\n";
+    let config = Config::from_toml(text).expect("config must parse");
+    assert!(config.server.tls.is_none());
+}
+
+#[test]
+fn a_tls_block_requires_a_certificate_directory() {
+    let text = "[identity]\nmode = \"disabled\"\n\n[server.tls]\ncert_dir = \"\"\n\n[[routes]]\nname = \"api\"\nupstream = \"http://x\"\n";
+    let err = Config::from_toml(text).unwrap_err();
+    assert!(
+        err.to_string().contains("cert_dir"),
+        "the error must name the field, got: {err}"
+    );
+}
+
+#[test]
+fn a_tls_block_accepts_a_full_configuration() {
+    let text = r#"
+[identity]
+mode = "disabled"
+
+[server.tls]
+cert_dir = "/etc/ztgw/certs"
+redirect_bind = "0.0.0.0:80"
+challenge_dir = "/run/ztgw/acme-challenge"
+
+[[routes]]
+name = "api"
+upstream = "http://x"
+"#;
+    let config = Config::from_toml(text).expect("config must parse");
+    let tls = config.server.tls.as_ref().expect("tls must be present");
+    assert_eq!(tls.cert_dir, "/etc/ztgw/certs");
+    assert_eq!(tls.redirect_bind.as_deref(), Some("0.0.0.0:80"));
+}
+
+#[test]
+fn the_challenge_directory_defaults_when_omitted() {
+    let text = "[identity]\nmode = \"disabled\"\n\n[server.tls]\ncert_dir = \"/etc/ztgw/certs\"\n\n[[routes]]\nname = \"api\"\nupstream = \"http://x\"\n";
+    let config = Config::from_toml(text).expect("config must parse");
+    let tls = config.server.tls.as_ref().expect("tls must be present");
+    // A default exists so the common case does not need spelling out.
+    assert!(tls.challenge_dir.contains("acme-challenge"));
+    // The redirect listener is genuinely optional.
+    assert!(tls.redirect_bind.is_none());
+}

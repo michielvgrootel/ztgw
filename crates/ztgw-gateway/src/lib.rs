@@ -32,6 +32,7 @@ pub mod error;
 pub mod metrics;
 pub mod proxy;
 pub mod server;
+pub mod tls;
 
 pub use ztgw_config as config;
 pub use ztgw_identity as identity;

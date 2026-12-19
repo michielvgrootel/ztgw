@@ -291,12 +291,53 @@ CI runs the same four commands on every push, using the toolchain pinned in
 
 ## Limitations
 
-- **No TLS termination.** Put ztgw behind a load balancer or TLS proxy; it
-  speaks plain HTTP on both planes.
+- **TLS terminates at the gateway, but only one certificate per name.** SNI
+  selects between certificates by the subject alternative names the CA issued;
+  there is no per-name configuration beyond that.
+- **No DNS-01.** Only HTTP-01 issuance is implemented, so wildcards need a
+  challenge served on port 80 for every name, which does not work for
+  private or internal hosts. DNS-01 is the right answer there and is not built.
+- **No ARI.** Renewal is driven by reading the certificate's own expiry rather
+  than by ACME's renewal information extension, so a renewal always places a
+  fresh order instead of reusing an existing certificate.
 - **Single process.** Counters are in-memory and reset on restart; there is no
   shared state across instances.
 - **No request body inspection.** The body is streamed through, not buffered.
-- **No reload.** Config changes require a restart.
+- **No config reload.** Only certificates are re-read at runtime; a config
+  change still requires a restart.
+
+## HTTPS with Let's Encrypt
+
+TLS is optional. Without a `[server.tls]` block the gateway speaks plain HTTP
+exactly as before, which keeps existing deployments untouched.
+
+Certificate issuance is deliberately split from termination. `ztgw-keyd` is the
+only process that talks to a CA; the gateway reads certificates from a directory
+and never holds an ACME account key or DNS credentials. Compromising the
+internet-facing process therefore does not compromise the CA account.
+
+```sh
+# Issue and renew. Writes to the gateway's certificate directory.
+ztgw-keyd --domains app.example.com \
+          --cert-dir /etc/ztgw/certs \
+          --challenge-dir /run/ztgw/acme-challenge \
+          --contact you@example.com
+
+# Then point the gateway at the same directory.
+[server.tls]
+cert_dir = "/etc/ztgw/certs"
+redirect_bind = "0.0.0.0:80"
+challenge_dir = "/run/ztgw/acme-challenge"
+```
+
+HTTP-01 requires the CA to reach `http://app.example.com/.well-known/acme-challenge/<token>`
+on port 80. The gateway serves that path from `challenge_dir` on its redirect
+listener and sends everything else to HTTPS, so one listener handles both.
+
+Certificates are re-read every five minutes, so a renewal takes effect without
+a restart. A reload that would leave the gateway with no certificates is
+refused rather than applied, because dropping every connection is worse than
+serving a stale certificate.
 
 ## License
 
@@ -310,7 +351,7 @@ The build is gated, not just checked:
 | --- | --- |
 | `cargo fmt --check` | Formatting |
 | `cargo clippy -D warnings` | Plus `unwrap_used`, `expect_used`, `panic`, `indexing_slicing` in shipped code |
-| `cargo test --locked` | 78 tests; `--locked` fails if `Cargo.lock` drifted |
+| `cargo test --locked` | 99 tests; `--locked` fails if `Cargo.lock` drifted |
 | `cargo doc -D warnings` | Broken intra-doc links |
 | `cargo deny check` | Advisories, licences, banned crates, sources |
 | `cargo audit` | RustSec advisories against the locked tree |

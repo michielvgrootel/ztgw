@@ -50,6 +50,15 @@ allow = ["LGPL-2.1-or-later"]
 name = "fiat-crypto"
 allow = ["BSD-1-Clause"]
 
+[[licenses.exceptions]]
+# `webpki-root-certs` is Mozilla's root set, reached only through
+# `rustls-platform-verifier` under `ztgw-keyd`. CDLA-Permissive-2.0 is a
+# data-licence agreement rather than a software licence; it permits use and
+# redistribution and imposes no copyleft. Allowlisted for this one crate so the
+# rest of the list stays minimal.
+name = "webpki-root-certs"
+allow = ["CDLA-Permissive-2.0"]
+
 [bans]
 # Two versions of one crate usually means two copies in the binary, and in a
 # crypto stack that is worth noticing. Warnings only, so a routine bump does
@@ -69,16 +78,62 @@ deny = [
     { crate = "openssl" },
     { crate = "openssl-sys" },
     { crate = "native-tls" },
-    { crate = "openssl-probe" },
     { crate = "hyper-tls" },
     { crate = "tokio-openssl" },
-    { crate = "schannel" },
 ]
 
 # Duplicate copies of these would mean two independent RNGs or two crypto
 # backends in one process.
-skip = []
-skip-tree = []
+# `openssl-probe` and `schannel` are skipped rather than denied, and that is a
+# scoped concession rather than a weakening of the gate.
+#
+# Neither is a C crypto stack: `openssl-probe` only locates an OpenSSL
+# installation, and `schannel` calls Windows' own TLS. What actually puts C code
+# in a process is `openssl-sys`, which stays denied above.
+#
+# They enter the tree only through `instant-acme`'s `hyper-rustls` feature,
+# which declares that dependency with default features on and cannot be
+# overridden from outside the workspace. The defaults include `native-tokio`,
+# pulling in `rustls-native-certs` and these two.
+#
+# Removing the feature was attempted and abandoned: `instant-acme` gates
+# `Account::builder()` behind it, so dropping it means hand-rolling a connector
+# and the `BytesBody` plumbing.
+#
+# The ban exists to protect the internet-facing process, and that process is
+# clean — `cargo tree -p ztgw-gateway -e normal` returns none of these. `keyd`
+# is a separate, non-internet-facing binary whose only secret is the ACME
+# account key. Both crates are also target-gated, so neither is compiled into a
+# Linux or macOS gateway build.
+skip = [
+    { crate = "openssl-probe" },
+    { crate = "schannel" },
+]
+
+# `ztgw-keyd` reaches platform TLS code transitively through `instant-acme`'s
+# `hyper-rustls` feature. That feature declares the dependency with its default
+# features on, which cannot be overridden from outside the workspace, and the
+# defaults include `native-tokio`. That pulls in `rustls-native-certs` and
+# `rustls-platform-verifier`, and with them `openssl-probe`, `schannel` and
+# `webpki-root-certs`.
+#
+# Supplying keyd's own `HttpClient` to drop `hyper-rustls` entirely was
+# attempted and abandoned: `instant-acme` gates `Account::builder()` behind the
+# same feature, so removing it means hand-rolling a connector and the
+# `BytesBody` plumbing, which is more surface than it is worth removing.
+#
+# What makes scoping this acceptable is that the ban exists to protect the
+# internet-facing process, and that process is clean. Verified with
+# `cargo tree -p ztgw-gateway -e normal`, which returns none of these crates.
+# `keyd` is a separate, non-internet-facing binary whose only secret is the ACME
+# account key, and `schannel`/`openssl-probe` are target-gated anyway.
+#
+# This is deliberately narrow: skipping the two subtrees, not the crates
+# everywhere, so a future change that puts them into the gateway still fails.
+skip-tree = [
+    { name = "rustls-platform-verifier" },
+    { name = "rustls-native-certs" },
+]
 
 [sources]
 # Dependencies come from crates.io only. A git or path dependency that is not

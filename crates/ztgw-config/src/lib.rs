@@ -92,7 +92,8 @@ impl Config {
             }
         }
 
-        self.identity.validate()
+        self.identity.validate()?;
+        self.server.validate_tls()
     }
 
     /// First route whose host and path match accept the request.
@@ -121,6 +122,9 @@ pub struct ServerConfig {
     /// Per request upstream timeout, in seconds.
     #[serde(default = "default_timeout")]
     pub request_timeout_secs: u64,
+    /// TLS termination. When present the data plane serves HTTPS on `bind`.
+    #[serde(default)]
+    pub tls: Option<TlsConfig>,
 }
 
 impl Default for ServerConfig {
@@ -129,8 +133,57 @@ impl Default for ServerConfig {
             bind: default_bind(),
             admin_bind: None,
             request_timeout_secs: default_timeout(),
+            tls: None,
         }
     }
+}
+
+impl ServerConfig {
+    /// Validate the TLS block, if one is configured.
+    pub fn validate_tls(&self) -> Result<()> {
+        let Some(tls) = &self.tls else {
+            return Ok(());
+        };
+        if tls.cert_dir.trim().is_empty() {
+            return Err(Error::Config(
+                "server.tls.cert_dir must not be empty".to_string(),
+            ));
+        }
+        if let Some(redirect) = &tls.redirect_bind
+            && redirect.trim().is_empty()
+        {
+            return Err(Error::Config(
+                "server.tls.redirect_bind must not be empty".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// TLS termination settings.
+///
+/// Certificates are read from a directory written by `ztgw-keyd`, the process
+/// that talks to the CA. The gateway therefore never holds ACME credentials.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TlsConfig {
+    /// Directory holding `<name>.pem` / `<name>.key` pairs.
+    pub cert_dir: String,
+    /// Optional plain-HTTP address that redirects to HTTPS.
+    ///
+    /// Let's Encrypt HTTP-01 validation reaches the gateway on port 80, so this
+    /// listener also has to exist for issuance to succeed.
+    pub redirect_bind: Option<String>,
+    /// Directory `ztgw-keyd` writes HTTP-01 challenge tokens into.
+    ///
+    /// The gateway serves these on the redirect listener. Default
+    /// `/run/ztgw/acme-challenge`.
+    #[serde(default = "default_challenge_dir")]
+    pub challenge_dir: String,
+}
+
+fn default_challenge_dir() -> String {
+    "/run/ztgw/acme-challenge".to_string()
 }
 
 /// How inbound identity is established.

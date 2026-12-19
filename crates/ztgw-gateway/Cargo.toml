@@ -26,15 +26,22 @@ http-body.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 ztgw-config.workspace = true
 ztgw-identity.workspace = true
 ztgw-policy.workspace = true
+ztgw-tls.workspace = true
 
 [dev-dependencies]
 jsonwebtoken.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+tokio-rustls.workspace = true
