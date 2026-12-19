@@ -9,13 +9,17 @@ matches no explicit `allow` rule is refused.
 
 ```
                     ┌─────────────── ztgw ────────────────┐
-client ──JWT──►     │ route ─► authenticate ─► authorize  │
-                    │   │                        │        │
-                    │   404                  deny/allow   │
-                    │                        │            │
-                    │                    audit + metrics  │
-                    │                        │            │
-                    │                    scrub ─► upstream│
+client ──JWT──►     │ limit ─► route ─► authenticate      │
+                    │   │        │           │            │
+                    │  429      404         401           │
+                    │                  │                  │
+                    │              authorize              │
+                    │                  │                  │
+                    │             deny/allow              │
+                    │                  │                  │
+                    │           audit + metrics           │
+                    │                  │                  │
+                    │           scrub ─► upstream         │
                     └─────────────────────────────────────┘
 ```
 
@@ -33,6 +37,9 @@ for the rest of the request's life. ztgw assumes nothing is trusted:
   ordering or by a later `allow`.
 - **The credential stops at the edge.** `authorization` is stripped before the
   request leaves the gateway; the upstream receives a verified identity instead.
+- **Flood traffic is refused first.** A per-client rate limit is checked before
+  routing, authentication or auditing, so a flood cannot spend a signature
+  verification, an audit line, or an upstream connection.
 - **Everything is recorded.** One JSON audit line per request, with the subject,
   the decision, the policy that decided it, and the reason.
 
@@ -62,6 +69,9 @@ Set `RUST_LOG` to adjust verbosity (default `info`).
 
 For each request on the data plane:
 
+0. **Rate limit** — if `[server.rate_limit]` is configured and the request
+   carries a peer address, a client that has spent its allowance is refused with
+   **429** before anything else happens. See [Rate limiting](#rate-limiting).
 1. **Route** — the first `[[routes]]` whose `host` and `path_prefix` both match
    wins. No match → **404**, and nothing else happens.
 2. **Authenticate** — extract the token from the configured header
@@ -77,6 +87,38 @@ For each request on the data plane:
 The admin plane (`/healthz`, `/metrics`) bypasses all of this and must be bound
 to a private interface.
 
+## Rate limiting
+
+Off unless `[server.rate_limit]` is present. When on, each client address gets a
+fixed window of `requests` per `period_secs`; exceeding it is a **429**.
+
+The check sits **first**, ahead of routing, authentication and auditing. That
+placement is the point: flood traffic is refused before it can consume a policy
+evaluation, a signature verification, an audit line, or an upstream connection.
+A refused request still increments `ztgw_requests_total` and
+`ztgw_rate_limited_total`, and nothing else.
+
+```toml
+[server.rate_limit]
+requests = 120     # per client per window; also the burst size. Default 600.
+period_secs = 30   # window length. Default 60.
+```
+
+Two deliberate limits on what this does:
+
+- **The key is the peer address**, not `X-Forwarded-For`. A client chooses the
+  latter, so keying on it would let any client reset its own counter by sending
+  a different header. Behind a proxy that terminates the TCP connection, every
+  request looks like it came from the proxy — put the limiter where the real
+  address is visible, or make the proxy preserve it.
+- **A request with no peer address is not limited.** Tests that drive
+  `Gateway::handle` directly, and any caller without a connection, fall through
+  rather than sharing one anonymous bucket.
+
+State is in-process and per-shard, and idle buckets are swept, so memory stays
+bounded no matter how many distinct addresses are seen. Counters reset on
+restart, like the rest of the metrics.
+
 ## Configuration
 
 Any value may be written as `"env:VAR_NAME"` to read it from the environment —
@@ -90,6 +132,14 @@ unknown keys**, so a typo fails at startup instead of silently doing nothing.
 | `bind` | *(required)* | Data plane address, e.g. `"127.0.0.1:8080"`. |
 | `admin_bind` | *unset* | Admin plane address. Omit to disable `/healthz` and `/metrics`. |
 | `request_timeout_secs` | `30` | Per-request upstream timeout. |
+| `rate_limit` | *unset* | Per-client request allowance. Omit for no limit. |
+
+### `[server.rate_limit]`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `requests` | `600` | Requests one client may make per window. Also the burst size. Must be greater than 0. |
+| `period_secs` | `60` | Window length in seconds. Must be greater than 0. |
 
 ### `[identity]`
 
@@ -200,11 +250,13 @@ ztgw_allowed_total 1
 ztgw_denied_total 2
 ztgw_auth_failed_total 2
 ztgw_no_route_total 1
+ztgw_rate_limited_total 0
 ztgw_upstream_errors_total 0
 ```
 
 `ztgw_requests_total` counts requests that reached the data plane; the admin
-plane is not counted.
+plane is not counted. `ztgw_rate_limited_total` counts those refused by the
+limiter, which are counted as requests but never reach routing or authentication.
 
 > **Bind `admin_bind` to a private interface.** It is unauthenticated.
 
@@ -223,6 +275,11 @@ One JSON line per request, written to stdout or `--audit-log`:
 | `allowed` | Authorized and forwarded. |
 | `denied` | Refused by policy, or by authentication failure. |
 | `error` | Upstream connection or response failure. |
+
+A request refused by the rate limiter produces **no audit line** — it is turned
+away before the audit stage, and writing one per flooded request would put the
+flood straight into the audit log. It is visible in `ztgw_rate_limited_total`
+instead.
 
 Audit writes are serialized through a mutex so concurrent requests cannot
 interleave partial lines, and **write failures are swallowed** — auditing must
@@ -253,11 +310,17 @@ curl -i -H "authorization: Bearer $TOKEN" http://127.0.0.1:8080/nowhere       # 
 
 ## Development
 
-The workspace is split into four crates, each depending only on the ones to its
-left, so a change to routing cannot force a recompile of the policy engine:
+The workspace is split into six crates. The first five form a chain, each
+depending only on the ones to its left, so a change to routing cannot force a
+recompile of the policy engine; `ztgw-tls` is standalone and `ztgw-keyd` sits
+beside the gateway rather than in front of it:
 
 ```
-ztgw-config  ->  ztgw-identity  ->  ztgw-policy  ->  ztgw-gateway
+ztgw-config ─► ztgw-identity ─► ztgw-policy ─┐
+                                              ├─► ztgw-gateway
+ztgw-tls ─────────────────────────────────────┘
+
+ztgw-tls ─► ztgw-keyd
 ```
 
 | Crate | Responsibility |
@@ -265,14 +328,16 @@ ztgw-config  ->  ztgw-identity  ->  ztgw-policy  ->  ztgw-gateway
 | `ztgw-config` | TOML schema, loading, validation, `env:VAR` resolution |
 | `ztgw-identity` | JWT verification, `Principal` and `DevicePosture` extraction |
 | `ztgw-policy` | The default-deny authorization engine |
-| `ztgw-gateway` | Routing, the data/admin planes, proxying, audit, metrics |
+| `ztgw-tls` | Certificate store, SNI selection, the directory watcher |
+| `ztgw-gateway` | Routing, rate limiting, the data/admin planes, proxying, audit, metrics |
+| `ztgw-keyd` | ACME issuance and renewal: the only process that talks to a CA |
 
-`ztgw-gateway` re-exports the other three as modules (`ztgw_gateway::config`,
+`ztgw-gateway` re-exports the first three as modules (`ztgw_gateway::config`,
 `::identity`, `::policy`), so downstream code that only depends on the gateway
 does not need to name the sub-crates directly.
 
 ```sh
-cargo test                                  # 78 tests: unit, integration, e2e
+cargo test                                  # 133 tests: unit, integration, e2e
 cargo clippy --all-targets -- -D warnings   # must stay clean
 cargo fmt
 cargo doc --no-deps                         # broken doc links are errors in CI
@@ -284,7 +349,8 @@ crate cover internals that an integration test cannot reach, while the
 
 The end-to-end suite in `crates/ztgw-gateway/tests/gateway.rs` runs a real hyper
 upstream on `127.0.0.1:0` and drives `Gateway::handle` directly, so it exercises
-the full route → authenticate → authorize → scrub → proxy path in-process.
+the full limit → route → authenticate → authorize → scrub → proxy path
+in-process.
 
 CI runs the same four commands on every push, using the toolchain pinned in
 `rust-toolchain.toml`.
@@ -294,17 +360,18 @@ CI runs the same four commands on every push, using the toolchain pinned in
 - **TLS terminates at the gateway, but only one certificate per name.** SNI
   selects between certificates by the subject alternative names the CA issued;
   there is no per-name configuration beyond that.
-- **No DNS-01.** Only HTTP-01 issuance is implemented, so wildcards need a
-  challenge served on port 80 for every name, which does not work for
-  private or internal hosts. DNS-01 is the right answer there and is not built.
-- **No ARI.** Renewal is driven by reading the certificate's own expiry rather
-  than by ACME's renewal information extension, so a renewal always places a
-  fresh order instead of reusing an existing certificate.
+- **Rate limiting is per peer address and per process.** It cannot key on a
+  header a client controls, and counters are not shared between instances, so
+  the effective allowance is `requests` per instance per client.
 - **Single process.** Counters are in-memory and reset on restart; there is no
   shared state across instances.
 - **No request body inspection.** The body is streamed through, not buffered.
 - **No config reload.** Only certificates are re-read at runtime; a config
   change still requires a restart.
+- **ARI is only as good as the CA.** Renewal consults the ACME Renewal
+  Information extension when the CA offers it, but a CA that does not implement
+  RFC 9773 falls back to the local expiry window, and nothing verifies that a
+  CA's suggestion is one it will actually honour.
 
 ## HTTPS with Let's Encrypt
 
@@ -330,14 +397,66 @@ redirect_bind = "0.0.0.0:80"
 challenge_dir = "/run/ztgw/acme-challenge"
 ```
 
-HTTP-01 requires the CA to reach `http://app.example.com/.well-known/acme-challenge/<token>`
+### HTTP-01
+
+Requires the CA to reach `http://app.example.com/.well-known/acme-challenge/<token>`
 on port 80. The gateway serves that path from `challenge_dir` on its redirect
 listener and sends everything else to HTTPS, so one listener handles both.
+
+This is the default (`--challenge http-01`) and the only option for a host the
+CA can reach on port 80.
+
+### DNS-01
+
+For a host the CA cannot reach — an internal name, a wildcard, or a machine
+behind NAT — validation goes through DNS instead:
+
+```sh
+ztgw-keyd --domains '*.example.com' \
+          --challenge dns-01 \
+          --dns-hook /usr/local/bin/ztgw-dns-hook \
+          --cert-dir /etc/ztgw/certs \
+          --contact you@example.com
+```
+
+No port is involved, so `redirect_bind` and `challenge_dir` are irrelevant to
+DNS-01 issuance. A wildcard requires DNS-01: HTTP-01 cannot answer `*.` at all.
+
+The hook is your program, and `ztgw-keyd` deliberately knows nothing about your
+DNS provider. It is run as `<program> present` or `<program> absent`, with:
+
+| Variable | Contents |
+| --- | --- |
+| `ZTG_ACME_ACTION` | `present` or `absent` |
+| `ZTG_ACME_RECORD` | the full TXT name, e.g. `_acme-challenge.example.com` |
+| `ZTG_ACME_VALUE` | the digest to publish — **unset** for `absent` |
+
+The name and value travel through the environment rather than the command line
+so that they never appear in `ps` output. This is the certbot and lego model,
+and [ADR 0006](docs/adr/0006-dns-provider-as-an-external-hook.md) records why.
+
+**A `present` hook must not return until the record is queryable.** The CA
+fetches the moment the challenge is marked ready, so a hook that returns as soon
+as the API call is *accepted* will race propagation and fail validation. Waiting
+is the hook's job. A hook that runs longer than five minutes is killed.
+
+### Renewal
 
 Certificates are re-read every five minutes, so a renewal takes effect without
 a restart. A reload that would leave the gateway with no certificates is
 refused rather than applied, because dropping every connection is worse than
 serving a stale certificate.
+
+`ztgw-keyd` decides when to renew from two signals. The certificate's own
+expiry, against `--renew-window-secs` (default 30 days), is always authoritative.
+On top of that it asks the CA for an [ACME Renewal
+Information](https://www.rfc-editor.org/rfc/rfc9773.html) window, which lets a
+CA bring a renewal forward — for a key deprecation or an intermediate rotation,
+say — without waiting for the expiry to come close.
+
+The CA's suggestion can only ever renew *earlier*, never later: an unreachable
+ARI endpoint, or a CA that has not adopted the extension, cannot postpone a
+renewal that the local window says is due.
 
 ## License
 
@@ -351,7 +470,7 @@ The build is gated, not just checked:
 | --- | --- |
 | `cargo fmt --check` | Formatting |
 | `cargo clippy -D warnings` | Plus `unwrap_used`, `expect_used`, `panic`, `indexing_slicing` in shipped code |
-| `cargo test --locked` | 99 tests; `--locked` fails if `Cargo.lock` drifted |
+| `cargo test --locked` | 133 tests; `--locked` fails if `Cargo.lock` drifted |
 | `cargo doc -D warnings` | Broken intra-doc links |
 | `cargo deny check` | Advisories, licences, banned crates, sources |
 | `cargo audit` | RustSec advisories against the locked tree |

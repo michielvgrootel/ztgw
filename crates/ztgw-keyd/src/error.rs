@@ -37,6 +37,14 @@ pub enum Error {
     /// A private key could not be generated.
     #[error("cannot generate a private key: {0}")]
     Keygen(String),
+
+    /// A DNS hook could not publish or remove a challenge record.
+    #[error("DNS hook `{hook}` failed for `{record}`: {reason}")]
+    Dns {
+        hook: String,
+        record: String,
+        reason: String,
+    },
 }
 
 /// Convenience alias used throughout the crate.

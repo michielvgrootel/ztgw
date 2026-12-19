@@ -27,6 +27,7 @@ use crate::audit::{AuditRecord, Auditor, now_ms};
 use crate::error::Result;
 use crate::metrics::Metrics;
 use crate::proxy::{self, GatewayBody};
+use crate::ratelimit::RateLimiter;
 use crate::tls;
 
 /// Shared state for every request the gateway handles.
@@ -34,6 +35,8 @@ pub struct Gateway {
     config: Config,
     /// `None` only when `identity.mode = "disabled"`.
     authenticator: Option<Authenticator>,
+    /// `None` only when no `[server.rate_limit]` block is configured.
+    rate_limiter: Option<RateLimiter>,
     client: Client<HttpConnector, GatewayBody>,
     metrics: Arc<Metrics>,
     auditor: Arc<Auditor>,
@@ -47,11 +50,14 @@ impl Gateway {
             IdentityMode::Disabled => None,
         };
 
+        let rate_limiter = config.server.rate_limit.as_ref().map(RateLimiter::new);
+
         let client = Client::builder(TokioExecutor::new()).build(HttpConnector::new());
 
         Ok(Self {
             config,
             authenticator,
+            rate_limiter,
             client,
             metrics: Arc::new(Metrics::default()),
             auditor: Arc::new(auditor),
@@ -91,6 +97,19 @@ impl Gateway {
             .map(str::to_owned);
         let mut headers = parts.headers;
         let client_ip = peer.map(|a| a.ip());
+
+        // Rate limit, before anything else. A flood is turned away without
+        // routing, authenticating, or writing an audit record, so the cost of
+        // an attack stays proportional to the socket it arrived on. Requests
+        // with no peer address — a test driving `handle` directly — are not
+        // limited, since there is no address to attribute them to.
+        if let (Some(limiter), Some(ip)) = (&self.rate_limiter, client_ip)
+            && !limiter.allow(ip)
+        {
+            self.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
+            debug!(%ip, "rate limited");
+            return proxy::text_response(StatusCode::TOO_MANY_REQUESTS, "too many requests");
+        }
 
         let ctx = AuditCtx {
             request_id: request_id(),

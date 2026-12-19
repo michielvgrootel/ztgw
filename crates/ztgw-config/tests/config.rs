@@ -258,3 +258,140 @@ fn the_challenge_directory_defaults_when_omitted() {
     // The redirect listener is genuinely optional.
     assert!(tls.redirect_bind.is_none());
 }
+#[test]
+fn rate_limiting_is_unlimited_when_the_block_is_omitted() {
+    let config = Config::from_toml(&base()).expect("base config must parse");
+    // No block means no limiter at all rather than a default one: an operator
+    // who has not asked for limiting must not silently get it.
+    assert!(config.server.rate_limit.is_none());
+}
+
+#[test]
+fn a_rate_limit_block_is_parsed() {
+    let text = r#"
+[server]
+bind = "127.0.0.1:8080"
+
+[server.rate_limit]
+requests = 120
+period_secs = 30
+
+[identity]
+secret = "super-secret-value"
+
+[[routes]]
+name = "api"
+upstream = "http://127.0.0.1:3000"
+[routes.match]
+path_prefix = "/api"
+"#;
+    let config = Config::from_toml(text).expect("config must parse");
+    let rate = config.server.rate_limit.as_ref().expect("must be present");
+    assert_eq!(rate.requests, 120);
+    assert_eq!(rate.period_secs, 30);
+}
+
+#[test]
+fn rate_limit_fields_fall_back_to_their_defaults() {
+    // An empty block is legal. The defaults are a sane policy rather than a
+    // zero allowance, which would reject everybody.
+    let text = r#"
+[server]
+bind = "127.0.0.1:8080"
+
+[server.rate_limit]
+
+[identity]
+secret = "super-secret-value"
+
+[[routes]]
+name = "api"
+upstream = "http://127.0.0.1:3000"
+[routes.match]
+path_prefix = "/api"
+"#;
+    let config = Config::from_toml(text).expect("config must parse");
+    let rate = config.server.rate_limit.as_ref().expect("must be present");
+    assert_eq!(rate.requests, 600);
+    assert_eq!(rate.period_secs, 60);
+}
+
+#[test]
+fn an_unknown_rate_limit_field_is_rejected() {
+    // Every section denies unknown fields, so a misspelled policy key fails at
+    // load time rather than being silently ignored.
+    let text = r#"
+[server]
+bind = "127.0.0.1:8080"
+
+[server.rate_limit]
+requests = 10
+period_secs = 60
+burst = 5
+
+[identity]
+secret = "super-secret-value"
+
+[[routes]]
+name = "api"
+upstream = "http://127.0.0.1:3000"
+[routes.match]
+path_prefix = "/api"
+"#;
+    let err = Config::from_toml(text).unwrap_err();
+    assert!(err.to_string().contains("burst"), "got: {err}");
+}
+
+#[test]
+fn a_zero_request_allowance_is_rejected() {
+    // `requests = 0` would admit the first request and then refuse every one
+    // forever, which is an outage dressed up as a policy.
+    let text = r#"
+[server]
+bind = "127.0.0.1:8080"
+
+[server.rate_limit]
+requests = 0
+
+[identity]
+secret = "super-secret-value"
+
+[[routes]]
+name = "api"
+upstream = "http://127.0.0.1:3000"
+[routes.match]
+path_prefix = "/api"
+"#;
+    let err = Config::from_toml(text).unwrap_err();
+    assert!(
+        err.to_string().contains("requests must be greater than 0"),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn a_zero_period_is_rejected() {
+    // A zero period would divide by zero when the refill rate is computed.
+    let text = r#"
+[server]
+bind = "127.0.0.1:8080"
+
+[server.rate_limit]
+period_secs = 0
+
+[identity]
+secret = "super-secret-value"
+
+[[routes]]
+name = "api"
+upstream = "http://127.0.0.1:3000"
+[routes.match]
+path_prefix = "/api"
+"#;
+    let err = Config::from_toml(text).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("period_secs must be greater than 0"),
+        "got: {err}"
+    );
+}

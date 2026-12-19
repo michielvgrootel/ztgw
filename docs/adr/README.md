@@ -11,6 +11,7 @@ afterwards; a decision that changes gets a new record that supersedes the old.
 | [0003](0003-memory-safety-and-restriction-lints.md) | No `unsafe` in first-party code, enforced by lint | Accepted |
 | [0004](0004-configuration-and-secret-handling.md) | Strict config parsing, secrets referenced by environment | Accepted |
 | [0005](0005-certificate-handoff-through-a-directory.md) | Certificates reach the gateway through a directory, not gRPC | Accepted |
+| [0006](0006-dns-provider-as-an-external-hook.md) | DNS-01 is answered by an operator-supplied command hook, not a provider SDK | Accepted |
 
 ## Writing a new record
 

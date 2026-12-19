@@ -15,6 +15,8 @@ pub struct Metrics {
     pub auth_failed: AtomicU64,
     /// Requests that matched no configured route.
     pub no_route: AtomicU64,
+    /// Requests refused by the rate limiter.
+    pub rate_limited: AtomicU64,
     /// Upstream connection or response failures.
     pub upstream_errors: AtomicU64,
 }
@@ -32,6 +34,7 @@ impl Metrics {
             ("ztgw_denied_total", &self.denied),
             ("ztgw_auth_failed_total", &self.auth_failed),
             ("ztgw_no_route_total", &self.no_route),
+            ("ztgw_rate_limited_total", &self.rate_limited),
             ("ztgw_upstream_errors_total", &self.upstream_errors),
         ];
 
@@ -68,6 +71,7 @@ mod tests {
             "ztgw_denied_total",
             "ztgw_auth_failed_total",
             "ztgw_no_route_total",
+            "ztgw_rate_limited_total",
             "ztgw_upstream_errors_total",
         ] {
             assert!(

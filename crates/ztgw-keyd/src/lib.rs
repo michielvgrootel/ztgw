@@ -11,11 +11,14 @@
 //! # What it does
 //!
 //! 1. Load or create an ACME account, persisting its key.
-//! 2. For each domain, place an order and answer the HTTP-01 challenge by
-//!    writing a token file that the gateway serves on port 80.
+//! 2. For each domain, place an order and answer its challenge, either over
+//!    HTTP-01 (a token file the gateway serves on port 80) or DNS-01 (a TXT
+//!    record published through a [`dns`] provider).
 //! 3. Finalise the order and write the certificate and key to the gateway's
 //!    certificate directory.
-//! 4. Repeat on a timer, renewing before expiry.
+//! 4. Repeat on a timer, renewing on the schedule the CA suggests when it
+//!    supports ACME Renewal Information, and falling back to a fixed window
+//!    before expiry when it does not.
 //!
 //! The gateway never learns that any of this happened.
 
@@ -33,6 +36,8 @@
 )]
 
 pub mod account;
+pub mod ari;
+pub mod dns;
 pub mod error;
 pub mod issue;
 

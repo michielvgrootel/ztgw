@@ -93,7 +93,8 @@ impl Config {
         }
 
         self.identity.validate()?;
-        self.server.validate_tls()
+        self.server.validate_tls()?;
+        self.server.validate_rate_limit()
     }
 
     /// First route whose host and path match accept the request.
@@ -108,6 +109,14 @@ fn default_bind() -> String {
 
 fn default_timeout() -> u64 {
     30
+}
+
+fn default_rate_requests() -> u64 {
+    600
+}
+
+fn default_rate_period() -> u64 {
+    60
 }
 
 /// Listener configuration.
@@ -125,6 +134,9 @@ pub struct ServerConfig {
     /// TLS termination. When present the data plane serves HTTPS on `bind`.
     #[serde(default)]
     pub tls: Option<TlsConfig>,
+    /// Per-client request rate limiting. Absent means unlimited.
+    #[serde(default)]
+    pub rate_limit: Option<RateLimitConfig>,
 }
 
 impl Default for ServerConfig {
@@ -134,11 +146,20 @@ impl Default for ServerConfig {
             admin_bind: None,
             request_timeout_secs: default_timeout(),
             tls: None,
+            rate_limit: None,
         }
     }
 }
 
 impl ServerConfig {
+    /// Validate the rate limiting block, if one is configured.
+    pub fn validate_rate_limit(&self) -> Result<()> {
+        match &self.rate_limit {
+            Some(rate) => rate.validate(),
+            None => Ok(()),
+        }
+    }
+
     /// Validate the TLS block, if one is configured.
     pub fn validate_tls(&self) -> Result<()> {
         let Some(tls) = &self.tls else {
@@ -184,6 +205,48 @@ pub struct TlsConfig {
 
 fn default_challenge_dir() -> String {
     "/run/ztgw/acme-challenge".to_string()
+}
+
+/// Request rate limiting, applied per client address.
+///
+/// A token bucket: `requests` is both the burst size and the number granted
+/// per `period_secs`, so the sustained rate is `requests / period_secs` and a
+/// client may burst to `requests` at once.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateLimitConfig {
+    /// Requests one client may make per window, and the burst size.
+    #[serde(default = "default_rate_requests")]
+    pub requests: u64,
+    /// Length of the window, in seconds.
+    #[serde(default = "default_rate_period")]
+    pub period_secs: u64,
+}
+
+impl Default for RateLimitConfig {
+    fn default() -> Self {
+        Self {
+            requests: default_rate_requests(),
+            period_secs: default_rate_period(),
+        }
+    }
+}
+
+impl RateLimitConfig {
+    /// Reject settings that would either do nothing or block everyone.
+    pub fn validate(&self) -> Result<()> {
+        if self.period_secs == 0 {
+            return Err(Error::Config(
+                "server.rate_limit.period_secs must be greater than 0".to_string(),
+            ));
+        }
+        if self.requests == 0 {
+            return Err(Error::Config(
+                "server.rate_limit.requests must be greater than 0".to_string(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// How inbound identity is established.

@@ -21,6 +21,9 @@ path = "src/lib.rs"
 clap.workspace = true
 instant-acme.workspace = true
 rcgen.workspace = true
+# Needed to rebuild a `CertificateDer` from the PEM already on disk so an ARI
+# `CertificateIdentifier` can be derived for it.
+rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

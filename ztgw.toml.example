@@ -15,6 +15,22 @@ admin_bind = "127.0.0.1:9090"
 # Per-request upstream timeout, in seconds.
 request_timeout_secs = 30
 
+# --- Rate limiting ------------------------------------------------------
+# Per-client request allowance on the data plane. Omit the block entirely and
+# there is no limit.
+#
+# A client that exceeds it is answered 429 before the request is routed,
+# authenticated or audited, so flood traffic never reaches the policy engine,
+# the audit writer or your upstreams. The limit is keyed on the peer address,
+# which is the address the TCP connection came from — not `X-Forwarded-For`,
+# which a client controls. Put the gateway behind a proxy that rewrites the
+# source address if you need to limit on something else.
+[server.rate_limit]
+# Requests allowed per client per window. Also the burst size. Default 600.
+requests = 120
+# Window length in seconds. Default 60.
+period_secs = 30
+
 # --- TLS ----------------------------------------------------------------
 # Optional. Omit this section entirely and the data plane serves plain HTTP,
 # exactly as before.
@@ -34,7 +50,8 @@ request_timeout_secs = 30
 [server.tls]
 cert_dir = "/etc/ztgw/certs"
 # Plain-HTTP listener that redirects to HTTPS. Let's Encrypt HTTP-01 validation
-# reaches port 80, so this must exist for issuance to succeed.
+# reaches port 80, so this must exist for HTTP-01 issuance to succeed. DNS-01
+# needs no port at all, which is why it works for hosts the CA cannot reach.
 redirect_bind = "0.0.0.0:80"
 # Where `ztgw-keyd` writes challenge tokens for the gateway to serve.
 challenge_dir = "/run/ztgw/acme-challenge"

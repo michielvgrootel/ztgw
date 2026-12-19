@@ -3,10 +3,10 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-use ztgw_keyd::{account, issue};
+use ztgw_keyd::{account, ari, dns, issue};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -39,13 +39,38 @@ struct Cli {
     #[arg(long, default_value = "")]
     contact: String,
 
+    /// How the CA should validate each domain.
+    #[arg(long, value_enum, default_value_t = Challenge::Http01)]
+    challenge: Challenge,
+
+    /// Program that publishes DNS records. Required for `--challenge dns-01`.
+    ///
+    /// It is run as `<program> present` or `<program> absent`, with the record
+    /// name in `ZTG_ACME_RECORD` and the value to publish in `ZTG_ACME_VALUE`.
+    /// See the crate's `dns` module for the full contract.
+    #[arg(long)]
+    dns_hook: Option<PathBuf>,
+
     /// Issue once and exit, rather than looping to renew.
     #[arg(long)]
     once: bool,
 
     /// Renew when less than this many seconds remain. Default 30 days.
+    ///
+    /// This is the floor when the CA supports ACME Renewal Information and the
+    /// whole story when it does not: a certificate this close to expiry is
+    /// always renewed, whatever the CA suggests.
     #[arg(long, default_value_t = 30 * 24 * 3600)]
     renew_window_secs: i64,
+}
+
+/// The challenge types this binary can answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Challenge {
+    /// Serve a token file over HTTP on port 80.
+    Http01,
+    /// Publish a TXT record through `--dns-hook`.
+    Dns01,
 }
 
 #[tokio::main]
@@ -77,6 +102,22 @@ async fn run(cli: &Cli) -> ztgw_keyd::Result<()> {
         });
     }
 
+    let method = match cli.challenge {
+        Challenge::Http01 => issue::ChallengeMethod::Http01,
+        Challenge::Dns01 => issue::ChallengeMethod::Dns01,
+    };
+    if method == issue::ChallengeMethod::Dns01 && cli.dns_hook.is_none() {
+        return Err(ztgw_keyd::Error::Domain {
+            domain: "<none>".to_string(),
+            reason: "--challenge dns-01 requires --dns-hook".to_string(),
+        });
+    }
+    // Built once: a provider holds no per-request state.
+    let provider = cli
+        .dns_hook
+        .as_ref()
+        .map(|program| dns::CommandProvider::new(program.clone()));
+
     let account = account::load_or_create(&cli.state_dir, &cli.directory, &cli.contact).await?;
     let paths = issue::Paths {
         cert_dir: cli.cert_dir.clone(),
@@ -85,13 +126,38 @@ async fn run(cli: &Cli) -> ztgw_keyd::Result<()> {
 
     loop {
         for domain in &cli.domains {
-            // An existing certificate that is not close to expiry is left
-            // alone: re-issuing on every start would burn rate limits.
-            if !cli.once && certificate_is_fresh(&paths, domain, cli.renew_window_secs) {
+            let cert_pem = std::fs::read(cert_path(&paths, domain)).ok();
+
+            // `--once` means "issue now", whatever is already on disk.
+            let plan = if cli.once {
+                ari::Plan {
+                    renew: true,
+                    replaces: None,
+                }
+            } else {
+                ari::plan(
+                    &account,
+                    cert_pem.as_deref(),
+                    cli.renew_window_secs,
+                    unix_now(),
+                )
+                .await
+            };
+
+            // An existing certificate that is not due is left alone:
+            // re-issuing on every start would burn rate limits.
+            if !plan.renew {
                 tracing::debug!(domain, "certificate is fresh; skipping");
                 continue;
             }
-            if let Err(e) = issue::issue(&account, domain, &paths).await {
+
+            let request = issue::Request {
+                domain,
+                method,
+                dns: provider.as_ref().map(|p| p as &dyn dns::DnsProvider),
+                replaces: plan.replaces,
+            };
+            if let Err(e) = issue::issue(&account, request, &paths).await {
                 // One bad domain must not stop the others from being renewed.
                 tracing::error!(domain, error = %e, "issuance failed");
             }
@@ -106,20 +172,19 @@ async fn run(cli: &Cli) -> ztgw_keyd::Result<()> {
     }
 }
 
-/// Whether a certificate for `domain` already exists and is not due.
-fn certificate_is_fresh(paths: &issue::Paths, domain: &str, window: i64) -> bool {
+/// Where the certificate for `domain` is kept.
+///
+/// The `*` of a wildcard becomes `_`, so `*.example.com` and `example.com`
+/// cannot collide on one filename.
+fn cert_path(paths: &issue::Paths, domain: &str) -> PathBuf {
     let stem = domain.replace('*', "_");
-    let cert_path = paths.cert_dir.join(format!("{stem}.pem"));
-    let Ok(pem) = std::fs::read_to_string(&cert_path) else {
-        return false;
-    };
-    // Only the certificate is read; the private key is not needed to decide.
-    let Ok(not_after) = ztgw_tls::read_expiry(pem.as_bytes()) else {
-        return false;
-    };
-    let now = std::time::SystemTime::now()
+    paths.cert_dir.join(format!("{stem}.pem"))
+}
+
+/// Current Unix time in seconds.
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    !issue::needs_renewal(not_after, window, now)
+        .unwrap_or(0)
 }

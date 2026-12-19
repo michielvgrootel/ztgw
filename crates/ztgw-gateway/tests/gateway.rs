@@ -19,8 +19,9 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde_json::{Value, json};
+use std::net::SocketAddr;
 
-use ztgw_config::Config;
+use ztgw_config::{Config, RateLimitConfig};
 use ztgw_gateway::audit::Auditor;
 use ztgw_gateway::proxy;
 use ztgw_gateway::server::Gateway;
@@ -301,4 +302,87 @@ async fn authenticated_but_unruled_is_forbidden() {
         .handle(request("GET", "/api/users", Some(&jwt(&["users"]))), None)
         .await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+/// A gateway with a tight per-client allowance, for exercising the limiter.
+fn limited_gateway(upstream: &str, requests: u64, period_secs: u64) -> Gateway {
+    let mut config = config_for(upstream);
+    config.server.rate_limit = Some(RateLimitConfig {
+        requests,
+        period_secs,
+    });
+    Gateway::new(config, Auditor::new(Box::new(std::io::sink()))).expect("gateway must build")
+}
+
+#[tokio::test]
+async fn a_flood_past_the_allowance_is_refused_with_too_many_requests() {
+    let upstream = spawn_upstream().await;
+    let gw = limited_gateway(&upstream, 3, 60);
+    let peer: SocketAddr = "203.0.113.9:51234".parse().unwrap();
+
+    // Three are inside the allowance. Each is unauthenticated, so each earns a
+    // 401 — but each one is *processed*, which is the point.
+    for _ in 0..3 {
+        let response = gw.handle(request("GET", "/api/x", None), Some(peer)).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    // The fourth is refused before routing, so it never reaches authentication.
+    let response = gw.handle(request("GET", "/api/x", None), Some(peer)).await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    let rendered = gw.metrics().render();
+    assert!(
+        rendered.contains("ztgw_rate_limited_total 1\n"),
+        "{rendered}"
+    );
+    // Only the three requests that were let through reached authentication.
+    // The refused one is counted as a request but never becomes an auth
+    // failure, which is what "before routing" is supposed to mean.
+    assert!(
+        rendered.contains("ztgw_auth_failed_total 3\n"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("ztgw_requests_total 4\n"), "{rendered}");
+}
+
+#[tokio::test]
+async fn the_allowance_is_per_client_address() {
+    let upstream = spawn_upstream().await;
+    let gw = limited_gateway(&upstream, 1, 60);
+
+    let flooded: SocketAddr = "203.0.113.9:51234".parse().unwrap();
+    gw.handle(request("GET", "/api/x", None), Some(flooded))
+        .await;
+    let response = gw
+        .handle(request("GET", "/api/x", None), Some(flooded))
+        .await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // A different client is untouched by somebody else's flood.
+    let bystander: SocketAddr = "203.0.113.10:51234".parse().unwrap();
+    let response = gw
+        .handle(request("GET", "/api/x", None), Some(bystander))
+        .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_request_with_no_peer_address_is_not_limited() {
+    let upstream = spawn_upstream().await;
+    let gw = limited_gateway(&upstream, 1, 60);
+
+    // There is no address to attribute the request to, so limiting it would
+    // mean refusing traffic for want of information rather than for cause.
+    for _ in 0..5 {
+        let response = gw.handle(request("GET", "/api/x", None), None).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+    assert!(
+        gw.metrics()
+            .render()
+            .contains("ztgw_rate_limited_total 0\n"),
+        "{}",
+        gw.metrics().render()
+    );
 }

@@ -31,6 +31,7 @@ pub mod audit;
 pub mod error;
 pub mod metrics;
 pub mod proxy;
+pub mod ratelimit;
 pub mod server;
 pub mod tls;
 
