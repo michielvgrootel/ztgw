@@ -6,11 +6,12 @@
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use http::header::{CONTENT_TYPE, HOST};
+use http::header::HOST;
 use http::{Request, Response, StatusCode, Uri};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
@@ -23,6 +24,7 @@ use ztgw_config::{Config, IdentityMode};
 use ztgw_identity::{Authenticator, DevicePosture, Principal};
 use ztgw_policy::{self as policy, Decision};
 
+use crate::admin;
 use crate::audit::{AuditRecord, Auditor, now_ms};
 use crate::error::Result;
 use crate::metrics::Metrics;
@@ -32,7 +34,12 @@ use crate::tls;
 
 /// Shared state for every request the gateway handles.
 pub struct Gateway {
-    config: Config,
+    /// Live configuration, swappable by the admin plane.
+    ///
+    /// An `Arc` behind the lock so readers clone the handle and drop the guard
+    /// immediately: `handle` is async and must never hold a
+    /// `std::sync` guard across an `.await`.
+    config: std::sync::RwLock<Arc<Config>>,
     /// `None` only when `identity.mode = "disabled"`.
     authenticator: Option<Authenticator>,
     /// `None` only when no `[server.rate_limit]` block is configured.
@@ -55,13 +62,42 @@ impl Gateway {
         let client = Client::builder(TokioExecutor::new()).build(HttpConnector::new());
 
         Ok(Self {
-            config,
+            config: std::sync::RwLock::new(Arc::new(config)),
             authenticator,
             rate_limiter,
             client,
             metrics: Arc::new(Metrics::default()),
             auditor: Arc::new(auditor),
         })
+    }
+
+    /// Snapshot of the configuration in effect.
+    ///
+    /// Cheap: one atomic reference count. Callers hold the snapshot for as long
+    /// as they need it without touching the lock again, so a request that
+    /// reconfigures mid-flight still routes and authorizes against a single
+    /// coherent version.
+    pub fn config(&self) -> Arc<Config> {
+        // A poisoned lock still holds a sound `Arc<Config>` — poisoning means
+        // some *other* thread panicked, not that this value is corrupt. Taking
+        // the inner value is strictly better than failing every request.
+        let guard = self
+            .config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(&guard)
+    }
+
+    /// Install a new configuration.
+    ///
+    /// Takes effect for the next request; in-flight requests keep the snapshot
+    /// they started with.
+    pub fn replace_config(&self, config: Config) {
+        let mut guard = self
+            .config
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Arc::new(config);
     }
 
     /// Shared counters, for the admin plane's `/metrics` endpoint.
@@ -85,6 +121,11 @@ impl Gateway {
     ) -> Response<GatewayBody> {
         let started = Instant::now();
         self.metrics.requests.fetch_add(1, Ordering::Relaxed);
+
+        // One snapshot for the whole request. Taking it here rather than per use
+        // means a reconfiguration landing mid-request cannot pair a route from
+        // one version with a policy list from another.
+        let config = self.config();
 
         let (parts, body) = req.into_parts();
         let method = parts.method.clone();
@@ -120,7 +161,7 @@ impl Gateway {
         };
 
         // 1. Route. Default deny: no route means no access.
-        let Some(route) = self.config.match_route(host.as_deref(), &path) else {
+        let Some(route) = config.match_route(host.as_deref(), &path) else {
             self.metrics.no_route.fetch_add(1, Ordering::Relaxed);
             ctx.record(
                 &self.auditor,
@@ -164,7 +205,7 @@ impl Gateway {
         };
 
         // 3. Policy. Deny rules win, and anything unruled is refused.
-        let granted = match policy::evaluate(&principal, &route.name, &self.config.policies) {
+        let granted = match policy::evaluate(&principal, &route.name, &config.policies) {
             Decision::Allow { policy } => policy,
             Decision::Deny { reason } => {
                 self.metrics.denied.fetch_add(1, Ordering::Relaxed);
@@ -252,7 +293,7 @@ impl Gateway {
         };
         *outbound.headers_mut() = headers;
 
-        let timeout = Duration::from_secs(self.config.server.request_timeout_secs);
+        let timeout = Duration::from_secs(config.server.request_timeout_secs);
         match tokio::time::timeout(timeout, self.client.request(outbound)).await {
             Err(_elapsed) => {
                 self.metrics.upstream_errors.fetch_add(1, Ordering::Relaxed);
@@ -306,12 +347,18 @@ const RELOAD_INTERVAL_SECS: u64 = 300;
 /// Returns once a shutdown signal arrives. In-flight connections are abandoned
 /// rather than drained; a production deployment would want
 /// `hyper_util::server::conn::auto::Builder::with_graceful_shutdown`.
-pub async fn serve(config: Config, auditor: Auditor) -> Result<()> {
+pub async fn serve(config: Config, config_path: Option<PathBuf>, auditor: Auditor) -> Result<()> {
     let gateway = Arc::new(Gateway::new(config, auditor)?);
+
+    // Listener setup reads the configuration once, at startup. Unlike the data
+    // plane these bindings are *not* re-read after a reconfiguration: moving the
+    // port or re-keying TLS under a running process would drop every connection,
+    // so that still needs a restart.
+    let config = gateway.config();
 
     // TLS is optional. Without a `[server.tls]` block the data plane speaks
     // plain HTTP exactly as before, so existing deployments are unaffected.
-    let tls = match gateway.config.server.tls.clone() {
+    let tls = match config.server.tls.clone() {
         Some(tls) => Some(Arc::new(tls::TlsTerminator::new(&tls)?)),
         None => None,
     };
@@ -320,7 +367,7 @@ pub async fn serve(config: Config, auditor: Auditor) -> Result<()> {
         tls.clone().spawn_reload_task(RELOAD_INTERVAL_SECS);
     }
 
-    let bind = gateway.config.server.bind.clone();
+    let bind = config.server.bind.clone();
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     info!(%bind, tls = tls.is_some(), "data plane listening");
 
@@ -333,9 +380,8 @@ pub async fn serve(config: Config, auditor: Auditor) -> Result<()> {
     // A plain-HTTP listener that redirects to HTTPS. It also has to exist for
     // Let's Encrypt HTTP-01 validation, which reaches port 80.
     if let (Some(tls_config), Some(redirect_bind)) = (
-        gateway.config.server.tls.as_ref(),
-        gateway
-            .config
+        config.server.tls.as_ref(),
+        config
             .server
             .tls
             .as_ref()
@@ -353,12 +399,28 @@ pub async fn serve(config: Config, auditor: Auditor) -> Result<()> {
             // homogeneous so a failure here is still observable.
             Ok::<_, crate::error::Error>(())
         }));
+    } else if config.server.tls.is_some() {
+        // Not fatal: DNS-01 and an internal CA need no inbound port. But an
+        // unset `redirect_bind` is the most common reason HTTP-01 validation
+        // times out, and nothing else in the logs hints at it.
+        warn!(
+            "TLS is enabled but server.tls.redirect_bind is unset; there is no \
+             plain-HTTP listener, so HTTP-01 validation cannot reach this gateway"
+        );
     }
 
-    if let Some(admin_bind) = gateway.config.server.admin_bind.clone() {
+    if let Some(admin_bind) = config.server.admin_bind.clone() {
         let admin_listener = tokio::net::TcpListener::bind(&admin_bind).await?;
-        info!(%admin_bind, "admin plane listening");
-        tasks.push(tokio::spawn(run_admin(gateway.clone(), admin_listener)));
+        // Without a config path there is nowhere to persist an edit, so the
+        // plane is built read-only rather than accepting changes that a restart
+        // would silently discard.
+        let state = Arc::new(admin::AdminState::new(gateway.clone(), config_path)?);
+        info!(
+            %admin_bind,
+            writable = state.is_writable(),
+            "admin plane listening"
+        );
+        tasks.push(tokio::spawn(run_admin(state, admin_listener)));
     }
 
     let _ = tokio::signal::ctrl_c().await;
@@ -461,36 +523,31 @@ async fn run_redirect(
 }
 
 /// Accept admin plane connections until the listener fails.
-async fn run_admin(gateway: Arc<Gateway>, listener: tokio::net::TcpListener) -> Result<()> {
+///
+/// Public so an integration test can bind an ephemeral port and drive the plane
+/// over a real socket, which is the only way to exercise the authentication
+/// gating end to end.
+pub async fn run_admin(
+    state: Arc<admin::AdminState>,
+    listener: tokio::net::TcpListener,
+) -> Result<()> {
     loop {
         let (stream, _peer) = listener.accept().await?;
-        let gateway = gateway.clone();
+        let state = state.clone();
         tokio::spawn(async move {
             let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
             let service = hyper::service::service_fn(move |req: Request<Incoming>| {
-                let gateway = gateway.clone();
-                async move { Ok::<_, Infallible>(admin_response(&gateway, req)) }
+                let state = state.clone();
+                async move {
+                    let response = admin::handle(state, req).await;
+                    Ok::<_, Infallible>(response)
+                }
             });
             let io = hyper_util::rt::TokioIo::new(stream);
             if let Err(e) = builder.serve_connection(io, service).await {
                 debug!(error = %e, "admin plane connection error");
             }
         });
-    }
-}
-
-/// Answer health and metrics requests on the admin plane.
-fn admin_response(gateway: &Gateway, req: Request<Incoming>) -> Response<GatewayBody> {
-    match req.uri().path() {
-        "/healthz" => proxy::text_response(StatusCode::OK, "ok"),
-        "/metrics" => Response::builder()
-            .status(StatusCode::OK)
-            .header(CONTENT_TYPE, "text/plain; version=0.0.4")
-            .body(proxy::text_body(&gateway.metrics().render()))
-            .unwrap_or_else(|_| {
-                proxy::text_response(StatusCode::INTERNAL_SERVER_ERROR, "metrics unavailable")
-            }),
-        _ => proxy::text_response(StatusCode::NOT_FOUND, "not found"),
     }
 }
 

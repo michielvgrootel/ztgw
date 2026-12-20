@@ -10,8 +10,16 @@
 [server]
 # Data plane: the proxy itself.
 bind = "127.0.0.1:8080"
-# Control plane: /healthz and /metrics. Omit to disable.
+# Control plane: /healthz, /metrics and the connections dashboard. Omit to
+# disable entirely.
 admin_bind = "127.0.0.1:9090"
+# Bearer token that unlocks writes from the dashboard. With this unset the
+# admin plane is read-only: health, metrics and the dashboard still work, but
+# every attempt to change a route or policy is refused with 403.
+#
+# Set this before exposing admin_bind anywhere but a private interface, and
+# prefer an env: reference so the token stays out of this file.
+# admin_token = "env:ZTGW_ADMIN_TOKEN"
 # Per-request upstream timeout, in seconds.
 request_timeout_secs = 30
 

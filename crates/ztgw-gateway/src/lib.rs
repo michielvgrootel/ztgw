@@ -27,6 +27,7 @@
     )
 )]
 
+pub mod admin;
 pub mod audit;
 pub mod error;
 pub mod metrics;

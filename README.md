@@ -130,7 +130,8 @@ unknown keys**, so a typo fails at startup instead of silently doing nothing.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `bind` | *(required)* | Data plane address, e.g. `"127.0.0.1:8080"`. |
-| `admin_bind` | *unset* | Admin plane address. Omit to disable `/healthz` and `/metrics`. |
+| `admin_bind` | *unset* | Admin plane address. Omit to disable `/healthz`, `/metrics` and the dashboard. |
+| `admin_token` | *unset* | Bearer token that unlocks the dashboard's write API. Unset means read-only. May be `env:VAR`. |
 | `request_timeout_secs` | `30` | Per-request upstream timeout. |
 | `rate_limit` | *unset* | Per-client request allowance. Omit for no limit. |
 
@@ -258,7 +259,52 @@ ztgw_upstream_errors_total 0
 plane is not counted. `ztgw_rate_limited_total` counts those refused by the
 limiter, which are counted as requests but never reach routing or authentication.
 
-> **Bind `admin_bind` to a private interface.** It is unauthenticated.
+> **Bind `admin_bind` to a private interface.** Once `admin_token` is set the
+> API is authenticated, but `/healthz` and `/metrics` never are, and the
+> dashboard itself is plain HTTP.
+
+### Managing connections
+
+`admin_bind` also serves a dashboard at `/` for editing the route table without
+a restart:
+
+```sh
+# The shell is public and carries no configuration.
+curl -s http://127.0.0.1:9090/ | head -1
+
+# The route table is not, once a token is configured.
+curl -s http://127.0.0.1:9090/api/config
+curl -s -H "Authorization: Bearer $ZTGW_ADMIN_TOKEN" \
+     http://127.0.0.1:9090/api/config
+
+curl -s -X PUT \
+     -H "Authorization: Bearer $ZTGW_ADMIN_TOKEN" \
+     -d '{"route":{"name":"internal","upstream":"http://127.0.0.1:3000",
+          "match":{"path_prefix":"/internal"}}}' \
+     http://127.0.0.1:9090/api/routes
+```
+
+Only `[[routes]]` and `[[policies]]` are editable. `bind`, `[server.tls]`,
+`[identity]` and `[server.rate_limit]` are compiled into the gateway at startup
+— the authenticator, rate limiter and TLS acceptor are built once — so the API
+accepts routes and policies and nothing else. Changing a listener or a key
+still requires a restart.
+
+Each edit is validated against the same rules the gateway enforces at boot, so
+the dashboard cannot install a configuration the gateway would refuse to start
+with: deleting the last route, or a route a policy still references, is rejected
+with `400` and leaves the running configuration untouched.
+
+A change is written to the configuration file *before* it is installed in
+memory, and the write is a temporary file plus a rename. If the write fails the
+running configuration is unchanged, so memory and disk cannot diverge. The
+file's permissions are carried across the rename, so a `chmod 600` config stays
+`600` rather than falling back to the umask default. Note that saving rewrites
+the whole document from its parsed form, which **discards comments** and reorders
+keys — keep a copy under version control if the file is hand-maintained.
+
+Edits apply to new requests only; a request already in flight keeps the
+configuration it started with.
 
 ## Audit trail
 
@@ -366,8 +412,10 @@ CI runs the same four commands on every push, using the toolchain pinned in
 - **Single process.** Counters are in-memory and reset on restart; there is no
   shared state across instances.
 - **No request body inspection.** The body is streamed through, not buffered.
-- **No config reload.** Only certificates are re-read at runtime; a config
-  change still requires a restart.
+- **No general config reload.** `[[routes]]` and `[[policies]]` can be edited
+  through the admin plane and take effect immediately, and certificates are
+  re-read at runtime. Everything else — `bind`, `[server.tls]`, `[identity]`,
+  `[server.rate_limit]` — is fixed at startup and still requires a restart.
 - **ARI is only as good as the CA.** Renewal consults the ACME Renewal
   Information extension when the CA offers it, but a CA that does not implement
   RFC 9773 falls back to the local expiry window, and nothing verifies that a

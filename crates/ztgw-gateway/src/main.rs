@@ -49,7 +49,9 @@ async fn main() -> ExitCode {
 async fn run(cli: &Cli) -> Result<()> {
     let config = Config::load(&cli.config)?;
     let auditor = Auditor::new(open_audit_log(cli.audit_log.as_deref())?);
-    ztgw_gateway::server::serve(config, auditor).await
+    // The path is handed to the gateway so admin-plane edits can be written
+    // back to it. Losing it would mean every edit vanishing on restart.
+    ztgw_gateway::server::serve(config, Some(cli.config.clone()), auditor).await
 }
 
 /// Open the audit log file, or `None` to write to stdout.

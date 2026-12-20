@@ -40,6 +40,22 @@ pub enum Error {
     /// JSON serialization or parsing failure.
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
+
+    /// A competing configuration change is already in progress.
+    #[error("another configuration change is in progress; retry")]
+    Busy,
+
+    /// A mutation was attempted on a read-only admin plane.
+    #[error("this admin plane is read-only: set server.admin_token to enable writes")]
+    ReadOnly,
+
+    /// An admin request body exceeded the size the plane will read.
+    #[error("request body too large")]
+    BodyTooLarge,
+
+    /// No configuration file is known, so changes cannot be persisted.
+    #[error("cannot persist: the gateway was not started with a configuration file")]
+    NotPersistable,
 }
 
 /// Convenience alias used throughout the crate.

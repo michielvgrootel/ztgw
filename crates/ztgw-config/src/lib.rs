@@ -11,10 +11,10 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::str::FromStr;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Top level configuration document.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
@@ -41,6 +41,15 @@ impl Config {
             source,
         })?;
         Self::from_toml(&text)
+    }
+
+    /// Render the document back to TOML.
+    ///
+    /// Used by the admin plane to persist edits. Note that this rewrites the
+    /// document from the parsed structure, so any comments and the original
+    /// key ordering in the source file are lost — see the admin docs.
+    pub fn to_toml(&self) -> Result<String> {
+        toml::to_string(self).map_err(|e| Error::Config(e.to_string()))
     }
 
     /// Reject configurations that cannot express the operator's intent.
@@ -120,14 +129,24 @@ fn default_rate_period() -> u64 {
 }
 
 /// Listener configuration.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     /// Address the data plane listens on.
     #[serde(default = "default_bind")]
     pub bind: String,
     /// Optional address for the admin plane (health and metrics).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin_bind: Option<String>,
+    /// Bearer token that unlocks the mutating admin API.
+    ///
+    /// Unset means the admin plane is read-only: health, metrics and the
+    /// dashboard still work, but no request can change configuration. That is
+    /// the deliberate default — a gateway whose admin port can rewrite routes
+    /// must not be reachable without a credential, and the token is read
+    /// through `resolve_secret` so it can live in the environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_token: Option<String>,
     /// Per request upstream timeout, in seconds.
     #[serde(default = "default_timeout")]
     pub request_timeout_secs: u64,
@@ -144,6 +163,7 @@ impl Default for ServerConfig {
         Self {
             bind: default_bind(),
             admin_bind: None,
+            admin_token: None,
             request_timeout_secs: default_timeout(),
             tls: None,
             rate_limit: None,
@@ -185,7 +205,7 @@ impl ServerConfig {
 ///
 /// Certificates are read from a directory written by `ztgw-keyd`, the process
 /// that talks to the CA. The gateway therefore never holds ACME credentials.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TlsConfig {
     /// Directory holding `<name>.pem` / `<name>.key` pairs.
@@ -194,6 +214,7 @@ pub struct TlsConfig {
     ///
     /// Let's Encrypt HTTP-01 validation reaches the gateway on port 80, so this
     /// listener also has to exist for issuance to succeed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redirect_bind: Option<String>,
     /// Directory `ztgw-keyd` writes HTTP-01 challenge tokens into.
     ///
@@ -212,7 +233,7 @@ fn default_challenge_dir() -> String {
 /// A token bucket: `requests` is both the burst size and the number granted
 /// per `period_secs`, so the sustained rate is `requests / period_secs` and a
 /// client may burst to `requests` at once.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RateLimitConfig {
     /// Requests one client may make per window, and the burst size.
@@ -250,7 +271,7 @@ impl RateLimitConfig {
 }
 
 /// How inbound identity is established.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum IdentityMode {
     /// Verify a signed token on every request.
@@ -261,31 +282,37 @@ pub enum IdentityMode {
 }
 
 /// Identity provider settings.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct IdentityConfig {
     #[serde(default)]
     pub mode: IdentityMode,
     /// Required `iss` claim. When unset the claim is not checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issuer: Option<String>,
     /// Accepted `aud` values. When empty the claim is not checked.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audience: Vec<String>,
     /// Signing algorithms that are accepted. Defaults to HS256.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub algorithms: Vec<String>,
     /// HMAC shared secret, either literal or `env:VAR`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret: Option<String>,
     /// PEM encoded public key for the RS and ES families.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_key_pem: Option<String>,
     /// Header carrying the credential. Defaults to `authorization`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header: Option<String>,
     /// Scheme that must precede the token. Defaults to `Bearer`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix: Option<String>,
     /// Clock skew allowance for `exp` and `nbf`, in seconds.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leeway_secs: Option<u64>,
     /// Claim holding group membership. Defaults to `groups`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub groups_claim: Option<String>,
 }
 
@@ -348,7 +375,7 @@ impl IdentityConfig {
 }
 
 /// Whether a policy grants or refuses access.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PolicyEffect {
     #[default]
@@ -357,7 +384,7 @@ pub enum PolicyEffect {
 }
 
 /// Device posture that a policy may demand.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct PostureRequirement {
     pub managed_device: bool,
@@ -367,26 +394,27 @@ pub struct PostureRequirement {
 }
 
 /// One authorization rule.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyConfig {
     pub name: String,
     #[serde(default)]
     pub effect: PolicyEffect,
     /// Restrict the rule to one route. `None` applies it to every route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route: Option<String>,
     /// Allowed subjects. Empty means any subject.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subjects: Vec<String>,
     /// Allowed groups. Empty means any group.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<String>,
     #[serde(default)]
     pub require: PostureRequirement,
 }
 
 /// A proxied destination.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Route {
     pub name: String,
@@ -418,10 +446,12 @@ impl Route {
 }
 
 /// Host and path constraints for a route.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct RouteMatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path_prefix: Option<String>,
 }
 

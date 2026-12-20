@@ -1,0 +1,484 @@
+//! The admin plane: authentication, validation and persistence of edits.
+//!
+//! These tests drive a real listener over a real socket. That is deliberate:
+//! the properties worth protecting — an unauthenticated caller cannot rewrite
+//! the route table — live in the HTTP layer, and a unit test that called
+//! `AdminState` directly would skip exactly the code under suspicion.
+
+// Tests unwrap freely: a broken fixture should fail loudly with the clearest
+// possible message. The workspace restriction lints keep panics out of
+// *shipped* code, where an `unwrap` on attacker input is a denial of service.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use std::sync::Arc;
+
+use http::{Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use serde_json::Value;
+
+use ztgw_config::Config;
+use ztgw_gateway::audit::Auditor;
+use ztgw_gateway::server::{Gateway, run_admin};
+
+const TOKEN: &str = "a-token-long-enough-to-be-credible";
+
+/// A minimal configuration with an admin plane on an ephemeral port.
+///
+/// `admin_token` is `None` unless `token` is supplied, which is what makes the
+/// read-only default testable.
+fn config_for(token: Option<&str>) -> Config {
+    let admin_token = match token {
+        Some(t) => format!("admin_token = \"{t}\"\n"),
+        None => String::new(),
+    };
+    let text = format!(
+        r#"
+[server]
+bind = "127.0.0.1:0"
+admin_bind = "127.0.0.1:0"
+{admin_token}
+[identity]
+mode = "disabled"
+
+[[routes]]
+name = "api"
+upstream = "http://127.0.0.1:9"
+
+[routes.match]
+path_prefix = "/api"
+
+[[policies]]
+name = "open"
+effect = "allow"
+"#
+    );
+    Config::from_toml(&text).expect("config must parse")
+}
+
+/// Start an admin plane on an ephemeral port and return its address plus the
+/// gateway it is backed by.
+async fn spawn_admin(
+    config: Config,
+    config_path: Option<std::path::PathBuf>,
+) -> (std::net::SocketAddr, Arc<Gateway>) {
+    let gateway = Arc::new(Gateway::new(config, Auditor::new(Box::new(std::io::sink()))).unwrap());
+    let state =
+        Arc::new(ztgw_gateway::admin::AdminState::new(gateway.clone(), config_path).unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = run_admin(state, listener).await;
+    });
+    (addr, gateway)
+}
+
+/// Issue one request against the admin plane and return status plus body.
+async fn call(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&str>,
+) -> (StatusCode, String) {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(format!("http://{addr}{path}"));
+    if let Some(token) = token {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    let req = builder
+        .body(Full::new(bytes::Bytes::copy_from_slice(
+            body.unwrap_or("").as_bytes(),
+        )))
+        .unwrap();
+    // Drive the request through a real hyper connection rather than calling
+    // `admin::handle` directly: header parsing and body handling are part of
+    // what is being tested.
+    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let io = hyper_util::rt::TokioIo::new(stream);
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(io).await.unwrap();
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let response = sender.send_request(req).await.unwrap();
+    let status = response.status();
+    let body = response.collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&body).to_string())
+}
+
+/// Write a configuration file to a unique temporary path.
+///
+/// The counter keeps concurrent tests from colliding on the same name; a clock
+/// reading alone is not enough because two tests can start in the same nanosecond.
+fn temp_config(config: &Config) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut path = std::env::temp_dir();
+    path.push(format!("ztgw-admin-{}-{seq}.toml", std::process::id()));
+    std::fs::write(&path, config.to_toml().unwrap()).unwrap();
+    path
+}
+
+fn routes_of(value: &Value) -> Vec<String> {
+    value["routes"]
+        .as_array()
+        .map(|r| {
+            r.iter()
+                .map(|route| route["name"].as_str().unwrap_or("").to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn the_dashboard_is_served_without_a_credential() {
+    let (addr, _gw) = spawn_admin(config_for(None), None).await;
+    let (status, body) = call(addr, "GET", "/", None, None).await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains("ztgw connections"),
+        "the shell should render, got: {body}"
+    );
+    // The shell must not embed configuration, which is why it is safe to serve
+    // it unauthenticated.
+    assert!(
+        !body.contains("http://127.0.0.1:9"),
+        "the shell must not carry the upstream table"
+    );
+}
+
+#[tokio::test]
+async fn health_and_metrics_stay_open() {
+    let (addr, _gw) = spawn_admin(config_for(Some(TOKEN)), None).await;
+
+    let (status, body) = call(addr, "GET", "/healthz", None, None).await;
+    assert_eq!(status, StatusCode::OK, "healthz must not need a token");
+    assert_eq!(body, "ok");
+
+    let (status, body) = call(addr, "GET", "/metrics", None, None).await;
+    assert_eq!(status, StatusCode::OK, "metrics must not need a token");
+    assert!(body.contains("ztgw_requests_total"));
+}
+
+#[tokio::test]
+async fn a_write_is_refused_when_no_token_is_configured() {
+    // The central safety property: with no credential configured the plane is
+    // read-only. An unauthenticated caller must not be able to rewrite routes.
+    let (addr, gw) = spawn_admin(config_for(None), None).await;
+
+    let (status, _) = call(
+        addr,
+        "PUT",
+        "/api/routes",
+        None,
+        Some(r#"{"route":{"name":"evil","upstream":"http://evil.test"}}"#),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        gw.config().routes.len(),
+        1,
+        "the route table must be untouched"
+    );
+}
+
+#[tokio::test]
+async fn a_read_is_refused_without_the_token_once_one_is_configured() {
+    let (addr, _gw) = spawn_admin(config_for(Some(TOKEN)), None).await;
+
+    let (status, _) = call(addr, "GET", "/api/config", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_write_without_credentials_is_refused() {
+    let (addr, gw) = spawn_admin(config_for(Some(TOKEN)), None).await;
+
+    let (status, _) = call(
+        addr,
+        "PUT",
+        "/api/routes",
+        None,
+        Some(r#"{"route":{"name":"evil","upstream":"http://evil.test"}}"#),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(gw.config().routes.len(), 1);
+}
+
+#[tokio::test]
+async fn a_write_with_the_wrong_token_is_refused() {
+    let (addr, gw) = spawn_admin(config_for(Some(TOKEN)), None).await;
+
+    let (status, _) = call(
+        addr,
+        "PUT",
+        "/api/routes",
+        Some("not-the-token"),
+        Some(r#"{"route":{"name":"evil","upstream":"http://evil.test"}}"#),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(gw.config().routes.len(), 1);
+}
+#[tokio::test]
+async fn an_authenticated_write_changes_routing_and_is_persisted() {
+    let config = config_for(Some(TOKEN));
+    let path = temp_config(&config);
+    let (addr, gw) = spawn_admin(config, Some(path.clone())).await;
+
+    let (status, body) = call(
+        addr,
+        "PUT",
+        "/api/routes",
+        Some(TOKEN),
+        Some(
+            r#"{"route":{"name":"internal","upstream":"http://127.0.0.1:3000",
+                 "match":{"path_prefix":"/internal"}}}"#,
+        ),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let view: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(routes_of(&view), vec!["api", "internal"]);
+
+    // The running gateway must reflect it immediately, not just the response.
+    assert_eq!(gw.config().routes.len(), 2);
+
+    // And it must have reached the disk, so a restart keeps it.
+    let on_disk = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        on_disk.contains("internal"),
+        "the edit must be persisted, got:\n{on_disk}"
+    );
+    // The document on disk must still parse, or the gateway would not boot.
+    Config::from_toml(&on_disk).expect("persisted config must be valid");
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn an_invalid_change_is_rejected_and_leaves_the_running_config_alone() {
+    let config = config_for(Some(TOKEN));
+    let path = temp_config(&config);
+    let (addr, gw) = spawn_admin(config, Some(path.clone())).await;
+
+    // A path prefix that does not start with '/' fails `Config::validate`.
+    let (status, body) = call(
+        addr,
+        "PUT",
+        "/api/routes",
+        Some(TOKEN),
+        Some(
+            r#"{"route":{"name":"bad","upstream":"http://x.test",
+                 "match":{"path_prefix":"no-slash"}}}"#,
+        ),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert_eq!(
+        gw.config().routes.len(),
+        1,
+        "an invalid route must never reach the running gateway"
+    );
+    let on_disk = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        !on_disk.contains("bad"),
+        "an invalid route must not be written to disk"
+    );
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn deleting_the_last_route_is_refused() {
+    // `Config::validate` requires at least one route, so the admin plane must
+    // not be able to empty the table and strand the gateway.
+    let config = config_for(Some(TOKEN));
+    let path = temp_config(&config);
+    let (addr, gw) = spawn_admin(config, Some(path.clone())).await;
+
+    let (status, body) = call(
+        addr,
+        "DELETE",
+        "/api/routes",
+        Some(TOKEN),
+        Some(r#"{"name":"api"}"#),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert_eq!(gw.config().routes.len(), 1, "the last route must survive");
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn a_deletion_removes_the_route_and_persists() {
+    let mut config = config_for(Some(TOKEN));
+    config.routes.push(ztgw_config::Route {
+        name: "extra".to_string(),
+        match_: Default::default(),
+        upstream: "http://127.0.0.1:10".to_string(),
+        strip_prefix: false,
+    });
+    let path = temp_config(&config);
+    let (addr, gw) = spawn_admin(config, Some(path.clone())).await;
+
+    let (status, body) = call(
+        addr,
+        "DELETE",
+        "/api/routes",
+        Some(TOKEN),
+        Some(r#"{"name":"extra"}"#),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let view: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(routes_of(&view), vec!["api"]);
+    assert_eq!(gw.config().routes.len(), 1);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn a_policy_can_be_added_and_removed() {
+    let config = config_for(Some(TOKEN));
+    let path = temp_config(&config);
+    let (addr, gw) = spawn_admin(config, Some(path.clone())).await;
+
+    let (status, body) = call(
+        addr,
+        "PUT",
+        "/api/policies",
+        Some(TOKEN),
+        Some(r#"{"policy":{"name":"staff","effect":"allow","groups":["staff"]}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(gw.config().policies.len(), 2);
+
+    let (status, _) = call(
+        addr,
+        "DELETE",
+        "/api/policies",
+        Some(TOKEN),
+        Some(r#"{"name":"staff"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(gw.config().policies.len(), 1);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn a_token_without_a_config_file_leaves_the_plane_read_only() {
+    // The gateway was started without a path, so there is nowhere to write an
+    // edit. Offering the edit and failing on save would be a worse experience
+    // than refusing it up front, and silently accepting an edit that a restart
+    // discards would be worst of all.
+    let (addr, gw) = spawn_admin(config_for(Some(TOKEN)), None).await;
+
+    let (status, _) = call(
+        addr,
+        "PUT",
+        "/api/routes",
+        Some(TOKEN),
+        Some(r#"{"route":{"name":"evil","upstream":"http://evil.test"}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(gw.config().routes.len(), 1);
+}
+
+#[tokio::test]
+async fn an_unknown_path_is_not_found() {
+    let (addr, _gw) = spawn_admin(config_for(None), None).await;
+    let (status, _) = call(addr, "GET", "/api/nope", None, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// A body past the admin plane's limit is refused as a client error.
+///
+/// The limit exists so an unauthenticated-adjacent caller cannot make the
+/// gateway buffer an unbounded document, and it is only worth having if it is
+/// actually reported: a 500 would read as our fault and hide the fact that the
+/// request was simply too large.
+#[tokio::test]
+async fn an_oversized_body_is_refused_as_too_large() {
+    let config = config_for(Some(TOKEN));
+    let path = temp_config(&config);
+    let (addr, gw) = spawn_admin(config, Some(path.clone())).await;
+
+    // Comfortably past the 256 KiB limit, and still well-formed JSON so the
+    // refusal can only be about the size.
+    let filler = "x".repeat(300 * 1024);
+    let body = format!(r#"{{"route":{{"name":"big","upstream":"{filler}"}}}}"#);
+
+    let (status, _) = call(addr, "PUT", "/api/routes", Some(TOKEN), Some(&body)).await;
+
+    assert_eq!(
+        status,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "an oversized body must be the client's problem, not a 500"
+    );
+    assert_eq!(
+        gw.config().routes.len(),
+        1,
+        "the oversized body must not land"
+    );
+
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Saving must not widen the permissions of the configuration file.
+///
+/// `rename` installs the temporary file's inode, and with it the temporary
+/// file's mode, so without an explicit carry-across the umask default would
+/// replace a deliberately restrictive mode on the first save. A config holding
+/// literals at `0600` would become readable by every local account.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_save_preserves_the_configuration_file_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let config = config_for(Some(TOKEN));
+    let path = temp_config(&config);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let (addr, _gw) = spawn_admin(config, Some(path.clone())).await;
+    let (status, body) = call(
+        addr,
+        "PUT",
+        "/api/routes",
+        Some(TOKEN),
+        Some(
+            r#"{"route":{"name":"internal","upstream":"http://127.0.0.1:3000",
+                 "match":{"path_prefix":"/internal"}}}"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        mode, 0o600,
+        "a save must not widen the file from 0600, got {mode:o}"
+    );
+
+    let _ = std::fs::remove_file(&path);
+}

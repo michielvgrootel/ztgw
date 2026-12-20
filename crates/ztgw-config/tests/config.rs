@@ -395,3 +395,63 @@ path_prefix = "/api"
         "got: {err}"
     );
 }
+
+#[test]
+fn a_document_survives_a_toml_round_trip() {
+    // The admin plane persists edits by re-serializing the parsed document, so
+    // anything it can express must come back unchanged. A nested `match` table
+    // sitting alongside scalar fields is the shape most likely to break TOML
+    // key ordering, so this fixture exercises it deliberately.
+    let text = r#"
+[server]
+bind = "127.0.0.1:8080"
+request_timeout_secs = 15
+
+[identity]
+mode = "disabled"
+
+[[routes]]
+name = "api"
+upstream = "http://127.0.0.1:3000"
+strip_prefix = true
+
+[routes.match]
+host = "api.example.com"
+path_prefix = "/api"
+
+[[policies]]
+name = "staff"
+effect = "allow"
+route = "api"
+groups = ["staff"]
+
+[policies.require]
+mfa = true
+"#;
+
+    let first = Config::from_toml(text).expect("must parse");
+    let rendered = first.to_toml().expect("must serialize");
+    let second = Config::from_toml(&rendered)
+        .unwrap_or_else(|e| panic!("round-tripped document must parse: {e}\n---\n{rendered}"));
+
+    // Field by field, since `Config` does not derive `PartialEq`.
+    assert_eq!(second.routes.len(), 1);
+    assert_eq!(second.routes[0].name, "api");
+    assert_eq!(second.routes[0].upstream, "http://127.0.0.1:3000");
+    assert!(second.routes[0].strip_prefix);
+    assert_eq!(second.routes[0].match_.path_prefix.as_deref(), Some("/api"));
+    assert_eq!(
+        second.routes[0].match_.host.as_deref(),
+        Some("api.example.com")
+    );
+    assert_eq!(second.policies.len(), 1);
+    assert_eq!(second.policies[0].name, "staff");
+    assert_eq!(second.policies[0].route.as_deref(), Some("api"));
+    assert!(second.policies[0].require.mfa);
+    assert_eq!(second.server.request_timeout_secs, 15);
+    assert!(second.server.admin_token.is_none());
+
+    // Serializing again must be a fixed point, so a restart does not churn the
+    // file every time the UI saves.
+    assert_eq!(second.to_toml().expect("must serialize"), rendered);
+}
