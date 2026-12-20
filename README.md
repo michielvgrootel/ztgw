@@ -383,19 +383,32 @@ only process that talks to a CA; the gateway reads certificates from a directory
 and never holds an ACME account key or DNS credentials. Compromising the
 internet-facing process therefore does not compromise the CA account.
 
-```sh
-# Issue and renew. Writes to the gateway's certificate directory.
-ztgw-keyd --domains app.example.com \
-          --cert-dir /etc/ztgw/certs \
-          --challenge-dir /run/ztgw/acme-challenge \
-          --contact you@example.com
+The order matters, and running `ztgw-keyd` first does not work over HTTP-01: the
+CA validates while keyd is still running, so the gateway has to be up and
+answering port 80 before issuance begins. Configure the gateway and start it. It
+comes up with no certificates — TLS handshakes simply fail until one exists —
+but the redirect listener is up, which is exactly what the CA needs to reach.
 
-# Then point the gateway at the same directory.
+```toml
 [server.tls]
 cert_dir = "/etc/ztgw/certs"
 redirect_bind = "0.0.0.0:80"
 challenge_dir = "/run/ztgw/acme-challenge"
 ```
+
+Then issue:
+
+```sh
+# Writes into the same directory. The gateway picks the certificate up within
+# seconds of the write, with no restart.
+ztgw-keyd --domains app.example.com \
+          --cert-dir /etc/ztgw/certs \
+          --challenge-dir /run/ztgw/acme-challenge \
+          --contact you@example.com
+```
+
+DNS-01 is the exception: it needs no inbound port, so a gateway that is not yet
+running is fine, and a certificate can be issued before the gateway is deployed.
 
 ### HTTP-01
 
@@ -404,7 +417,8 @@ on port 80. The gateway serves that path from `challenge_dir` on its redirect
 listener and sends everything else to HTTPS, so one listener handles both.
 
 This is the default (`--challenge http-01`) and the only option for a host the
-CA can reach on port 80.
+CA can reach on port 80. Because validation is inbound, `redirect_bind` must be
+set and the gateway must already be listening when issuance starts.
 
 ### DNS-01
 

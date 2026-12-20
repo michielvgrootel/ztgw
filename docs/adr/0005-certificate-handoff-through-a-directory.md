@@ -63,3 +63,31 @@ timer. Only the transport of the *result* differs from the plan.
 When a second gateway instance exists, or when the plan's `ztgw-sync` is built.
 At that point the directory handoff should become the sealed-bundle channel and
 this ADR should be superseded.
+
+## Amendment: an empty directory is a startable state
+
+The gateway now starts with an empty or absent `cert_dir`. TLS handshakes fail
+until a certificate appears; the reload task then picks one up without a restart.
+
+This looks like it contradicts the refusal above, and the distinction is the
+point. A *reload* into nothing is still refused, because it would drop connections
+that were working. *Starting* with nothing is not a refusal but the only state a
+fresh deployment can be in.
+
+It was fatal, and that made first HTTP-01 issuance impossible. Let's Encrypt
+validates by fetching `http://host/.well-known/acme-challenge/<token>` on port 80,
+which the gateway serves on `redirect_bind`. But `TlsTerminator::new` ran before
+the redirect listener was bound, so an empty `cert_dir` stopped startup, no
+listener answered port 80, and the CA's fetch failed. Issuance could never produce
+the certificate whose absence had stopped the gateway — DNS-01 worked and masked
+it, because it needs no inbound port.
+
+Tolerance is deliberately narrow. An empty or missing directory qualifies; a
+directory that cannot be read, or a certificate that will not parse, stays fatal.
+A misconfiguration that starts anyway serves nothing behind a listener that looks
+healthy, which is worse to diagnose than a refusal at boot.
+
+Because the steady-state interval is a five-minute backstop for renewals, the
+reload task polls every five seconds while the store is empty. On a fresh
+deployment that poll is the only route by which a certificate arrives, and a
+multi-minute wait is indistinguishable from a hang.

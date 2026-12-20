@@ -15,6 +15,7 @@
 )]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use http::Request;
 use http_body_util::BodyExt;
@@ -50,12 +51,19 @@ async fn spawn_upstream() -> std::net::SocketAddr {
 }
 
 /// Write a self-signed cert/key pair for `host` into a temp directory.
+///
+/// The name carries a process-wide counter as well as the clock. Tests run in
+/// parallel, and two asking for a directory at the same instant can otherwise
+/// be handed the same path, where one's `remove_dir_all` deletes the other's
+/// certificate partway through its own test.
 fn cert_dir(host: &str) -> std::path::PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("ztgw-gw-tls-{nanos}"));
+    let dir = std::env::temp_dir().join(format!("ztgw-gw-tls-{nanos}-{seq}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
@@ -309,4 +317,180 @@ fn temp_challenge_dir() -> std::path::PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+// --- Bootstrapping: starting with no certificate at all -------------------
+//
+// A fresh deployment has an empty certificate directory, and HTTP-01 issuance
+// depends on the gateway being up to answer the CA on port 80. These pin the
+// behaviour that makes first issuance possible, and the boundary that keeps it
+// from degrading into "start up no matter what".
+
+/// An empty certificate directory must not stop the gateway from starting.
+///
+/// This is the state every fresh deployment is in. Were it fatal, the gateway
+/// would never come up to serve the ACME challenge on port 80 that was supposed
+/// to give it a certificate, and HTTP-01 could never bootstrap.
+#[test]
+fn a_gateway_starts_with_an_empty_certificate_directory() {
+    let dir = empty_dir("bootstrap-empty");
+    let tls = tls_config_for(&dir);
+
+    let terminator = TlsTerminator::new(&tls);
+    assert!(
+        terminator.is_ok(),
+        "an empty cert dir must not stop startup, or port 80 never answers the CA: {:?}",
+        terminator.err()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same for a directory that does not exist yet.
+///
+/// `ztgw-keyd` creates it, but it may not have run yet, and the gateway must
+/// not care.
+#[test]
+fn a_gateway_starts_when_the_certificate_directory_does_not_exist() {
+    let dir = empty_dir("bootstrap-missing");
+    let _ = std::fs::remove_dir_all(&dir);
+    let tls = tls_config_for(&dir);
+
+    let terminator = TlsTerminator::new(&tls);
+    assert!(
+        terminator.is_ok(),
+        "a missing cert dir must not stop startup: {:?}",
+        terminator.err()
+    );
+}
+
+/// Tolerating "nothing issued yet" must not become tolerating "broken".
+///
+/// A certificate that is present but unusable is a misconfiguration. Starting
+/// anyway would serve no TLS behind a listener that looks perfectly healthy.
+#[test]
+fn a_corrupt_certificate_still_stops_startup() {
+    let dir = empty_dir("bootstrap-corrupt");
+    std::fs::write(dir.join("site.pem"), "not a certificate\n").unwrap();
+    std::fs::write(dir.join("site.key"), "not a key\n").unwrap();
+    let tls = tls_config_for(&dir);
+
+    assert!(
+        TlsTerminator::new(&tls).is_err(),
+        "a certificate that cannot be parsed must still fail startup"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Starting empty is only half the fix; the bootstrap has to *complete*.
+///
+/// A certificate written after startup must be served without a restart,
+/// because on a fresh deployment there is nothing to restart into.
+#[tokio::test]
+async fn a_certificate_issued_after_startup_is_served_without_a_restart() {
+    let dir = empty_dir("bootstrap-late");
+
+    // Built up front so the client can be told to trust it, but deliberately
+    // left off disk: the gateway has to start without it.
+    let kp = rcgen::KeyPair::generate().unwrap();
+    let params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    let cert = params.self_signed(&kp).unwrap();
+
+    let terminator = Arc::new(TlsTerminator::new(&tls_config_for(&dir)).unwrap());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let term = Arc::clone(&terminator);
+    tokio::spawn(async move {
+        // One handshake before the certificate exists, one after.
+        for _ in 0..2 {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let _ = term.accept(stream).await;
+        }
+    });
+
+    let client = client_trusting(&cert.pem());
+
+    // Nothing on disk: there is no certificate to present, so the handshake
+    // cannot complete.
+    assert!(
+        handshake(addr, &client, "localhost").await.is_err(),
+        "a gateway holding no certificates must not complete a handshake"
+    );
+
+    // ztgw-keyd issues the certificate.
+    std::fs::write(dir.join("site.pem"), cert.pem()).unwrap();
+    std::fs::write(dir.join("site.key"), kp.serialize_pem()).unwrap();
+    // The reload task does this on its own within its poll interval; calling it
+    // here keeps the test off the timer.
+    terminator.reload();
+
+    assert!(
+        handshake(addr, &client, "localhost").await.is_ok(),
+        "a certificate issued after startup must be served without a restart"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An empty, uniquely named temporary directory.
+fn empty_dir(label: &str) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("ztgw-{label}-{nanos}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A TLS configuration pointing at `dir`.
+fn tls_config_for(dir: &std::path::Path) -> ztgw_config::TlsConfig {
+    ztgw_config::TlsConfig {
+        cert_dir: dir.display().to_string(),
+        redirect_bind: None,
+        challenge_dir: "/tmp/ztgw-test-challenge".to_string(),
+    }
+}
+
+/// A client configuration that trusts exactly `cert_pem`.
+fn client_trusting(cert_pem: &str) -> tokio_rustls::TlsConnector {
+    use rustls_pki_types::pem::PemObject;
+    let mut roots = rustls::RootCertStore::empty();
+    let der = rustls::pki_types::CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+        .next()
+        .and_then(Result::ok)
+        .unwrap();
+    roots.add(der).unwrap();
+
+    let cfg = rustls::client::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    tokio_rustls::TlsConnector::from(Arc::new(cfg))
+}
+
+/// Attempt one TLS handshake to `addr`, reporting whether it completed.
+async fn handshake(
+    addr: std::net::SocketAddr,
+    client: &tokio_rustls::TlsConnector,
+    name: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let tcp = tokio::net::TcpStream::connect(addr).await?;
+    // Owned rather than borrowed: `timeout` requires a `'static` future, and a
+    // `ServerName` parsed from `&str` would borrow the parameter.
+    let name = rustls::pki_types::ServerName::try_from(name.to_string())?;
+    // Bounded so a server that never answers fails the test rather than
+    // hanging it.
+    let _tls = tokio::time::timeout(std::time::Duration::from_secs(5), client.connect(name, tcp))
+        .await
+        .map_err(|_| "handshake timed out")??;
+    Ok(())
 }
