@@ -31,6 +31,15 @@ ones in the stages a request passes through before it is forwarded:
   or a `deny` that ordering can bypass, is a vulnerability.
 - **Header scrubbing.** The upstream must not receive credentials or
   hop-by-hop headers that were intended for the edge.
+- **The admin plane.** `admin_bind` serves an API and a dashboard that rewrite
+  the route table at runtime. Once `server.admin_token` is set, reads are gated
+  too; with it unset the plane is read-only and every write is a 403. What a
+  report here would look like: a write that succeeds without the credential, a
+  read that leaks the route table without it, a way to change `bind`,
+  `[identity]`, `[server.tls]` or the rate limit through the API, or a body that
+  is buffered past the plane's limit. Note the plane is plain HTTP with no TLS
+  of its own, so it is expected to be bound to a private interface — that is a
+  documented deployment requirement rather than a vulnerability in itself.
 
 Test only against a deployment you own or have explicit permission to test.
 

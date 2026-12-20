@@ -136,6 +136,109 @@ fn routes_of(value: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Each render loop must clone a row template that has every cell it writes.
+///
+/// This is the assertion that was missing when the policy table regressed to
+/// showing names only: the page shared one row template between routes and
+/// policies, and the policy columns were never in it. `cell` skipped the
+/// missing classes silently, so the page rendered confidently and wrongly.
+///
+/// The binding matters as much as the classes. An earlier version of this test
+/// checked that each class existed in *some* template, and passed even with the
+/// shared template restored, because both templates were still present. So the
+/// loop that renders a policy is tied to the template it must clone, and that
+/// template alone is checked.
+///
+/// Checking the markup here rather than in a browser is deliberate. The whole
+/// page is one static string, so the coupling can be checked directly — and the
+/// script cannot be imported, so this is the only place it can be pinned.
+#[tokio::test]
+async fn each_render_loop_clones_a_template_with_every_cell_it_writes() {
+    let (addr, _gw) = spawn_admin(config_for(None), None).await;
+    let (status, body) = call(addr, "GET", "/", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let script_start = body
+        .find("<script>")
+        .expect("the dashboard script is missing");
+    let script = &body[script_start..];
+
+    // Each table, the loop that renders it, the row template it must clone,
+    // and the cells that loop writes.
+    let route_cells: &[&str] = &["c-name", "c-host", "c-prefix", "c-upstream", "c-strip"];
+    let policy_cells: &[&str] = &[
+        "c-name",
+        "c-effect",
+        "c-route",
+        "c-subjects",
+        "c-groups",
+        "c-requires",
+    ];
+    let tables: [(&str, &str, &str, &[&str]); 2] = [
+        (
+            "Routes",
+            "for (const route of routes)",
+            "row-template",
+            route_cells,
+        ),
+        (
+            "Policies",
+            "for (const policy of policies)",
+            "policy-row-template",
+            policy_cells,
+        ),
+    ];
+
+    for (table, render_loop, template_id, expected) in tables {
+        let start = script
+            .find(render_loop)
+            .unwrap_or_else(|| panic!("the dashboard has no `{render_loop}` loop"));
+        let end = script[start..]
+            .find("\n  }")
+            .map(|offset| start + offset)
+            .unwrap_or_else(|| panic!("the `{render_loop}` loop is unterminated"));
+        let loop_body = &script[start..end];
+
+        // The loop must clone the template that actually has its columns.
+        let template_at = body
+            .find(&format!("<template id=\"{template_id}\""))
+            .unwrap_or_else(|| panic!("the dashboard has no {template_id} template"));
+        let template_end = body[template_at..]
+            .find("</template>")
+            .map(|offset| template_at + offset)
+            .expect("the row template is unterminated");
+        let template = &body[template_at..template_end];
+
+        assert!(
+            loop_body.contains(&format!("$(\"{template_id}\")")),
+            "the `{render_loop}` loop does not clone {template_id}, so {table} rows come from the wrong template"
+        );
+
+        for class in expected {
+            assert!(
+                template.contains(&format!(r#"class="{class}""#)),
+                "{template_id} has no .{class} cell, so the {table} loop silently drops that column"
+            );
+        }
+
+        // A row with fewer cells than the header has columns renders shifted,
+        // which is a second way to end up with a silently wrong table.
+        let thead = body
+            .find(&format!("<h2>{table}</h2>"))
+            .unwrap_or_else(|| panic!("the dashboard has no {table} heading"));
+        let thead_end = body[thead..]
+            .find("</thead>")
+            .map(|offset| thead + offset)
+            .expect("the table header is unterminated");
+        let columns = body[thead..thead_end].matches("<th>").count();
+        let cells = template.matches("<td").count();
+        assert_eq!(
+            cells, columns,
+            "{template_id} has {cells} cells under a {columns}-column {table} header"
+        );
+    }
+}
+
 #[tokio::test]
 async fn the_dashboard_is_served_without_a_credential() {
     let (addr, _gw) = spawn_admin(config_for(None), None).await;

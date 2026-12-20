@@ -265,8 +265,8 @@ limiter, which are counted as requests but never reach routing or authentication
 
 ### Managing connections
 
-`admin_bind` also serves a dashboard at `/` for editing the route table without
-a restart:
+`admin_bind` also serves a dashboard at `/` for editing routes and policies
+without a restart:
 
 ```sh
 # The shell is public and carries no configuration.
@@ -383,7 +383,7 @@ ztgw-tls ─► ztgw-keyd
 does not need to name the sub-crates directly.
 
 ```sh
-cargo test                                  # 136 tests: unit, integration, e2e
+cargo test                                  # 158 tests: unit, integration, e2e
 cargo clippy --all-targets -- -D warnings   # must stay clean
 cargo fmt
 cargo doc --no-deps                         # broken doc links are errors in CI
@@ -532,7 +532,7 @@ The build is gated, not just checked:
 | --- | --- |
 | `cargo fmt --check` | Formatting |
 | `cargo clippy -D warnings` | Plus `unwrap_used`, `expect_used`, `panic`, `indexing_slicing` in shipped code |
-| `cargo test --locked` | 136 tests; `--locked` fails if `Cargo.lock` drifted |
+| `cargo test --locked` | 158 tests; `--locked` fails if `Cargo.lock` drifted |
 | `cargo doc -D warnings` | Broken intra-doc links |
 | `cargo deny check` | Advisories, licences, banned crates, sources |
 | `cargo audit` | RustSec advisories against the locked tree |

@@ -550,6 +550,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
          autocomplete="off">
   <button id="reload">Reload</button>
   <button id="add-route">Add route…</button>
+  <button id="add-policy">Add policy…</button>
   <span id="status" class="muted"></span>
 </div>
 
@@ -569,6 +570,17 @@ const INDEX_HTML: &str = r#"<!doctype html>
   <tr>
     <td class="c-name"></td><td class="c-host"></td><td class="c-prefix"></td>
     <td class="c-upstream"><code></code></td><td class="c-strip"></td>
+    <td class="c-actions"></td>
+  </tr>
+</template>
+
+<!-- The policy columns are not the route columns, so this row is separate.
+     Sharing one row template rendered policy names with every other column
+     absent, because `cell` skips a class that the row does not contain. -->
+<template id="policy-row-template">
+  <tr>
+    <td class="c-name"></td><td class="c-effect"></td><td class="c-route"></td>
+    <td class="c-subjects"></td><td class="c-groups"></td><td class="c-requires"></td>
     <td class="c-actions"></td>
   </tr>
 </template>
@@ -596,7 +608,11 @@ function status(message, cls) {
 
 function cell(row, cls, text) {
   const el = row.querySelector("." + cls);
-  if (el) el.textContent = text;
+  // A missing cell is a bug in the row template, not a missing value. Skipping
+  // it silently once rendered a policy table showing only names, with effect,
+  // route, subjects, groups and posture all absent and no error to show for it.
+  if (!el) throw new Error("row template has no ." + cls + " cell");
+  el.textContent = text;
   return el;
 }
 
@@ -632,10 +648,10 @@ function render(routes, policies) {
   }
 
   for (const policy of policies) {
-    const row = $("row-template").content.firstElementChild.cloneNode(true);
+    const row = $("policy-row-template").content.firstElementChild.cloneNode(true);
     cell(row, "c-name", policy.name);
     const effect = cell(row, "c-effect", policy.effect);
-    if (effect) effect.className = "c-effect " + (policy.effect === "deny" ? "deny" : "allow");
+    effect.className = "c-effect " + (policy.effect === "deny" ? "deny" : "allow");
     cell(row, "c-route", policy.route ? policy.route : "any");
     cell(row, "c-subjects", policy.subjects && policy.subjects.length ? policy.subjects.join(", ") : "any");
     cell(row, "c-groups", policy.groups && policy.groups.length ? policy.groups.join(", ") : "any");
@@ -712,6 +728,39 @@ async function removeRoute(name) {
   mutate(() => call("DELETE", "/api/routes", { name: name }), "Route deleted.");
 }
 
+// The API has always accepted a policy; the page could previously delete one
+// but not create one, so the only way to add a rule was to hand-edit the file.
+function promptPolicy() {
+  // `prompt` returns null when the operator cancels, and every field below is
+  // dereferenced, so a cancel has to abort rather than fall through.
+  const name = window.prompt("Policy name");
+  if (!name) return;
+  const effect = window.prompt("Effect: allow or deny", "allow");
+  if (effect !== "allow" && effect !== "deny") {
+    status('Effect must be "allow" or "deny", got: ' + effect, "err");
+    return;
+  }
+  const route = window.prompt("Route this applies to (blank for any)", "");
+  const subjects = window.prompt("Subjects, comma separated (blank for any)", "");
+  const groups = window.prompt("Groups, comma separated (blank for any)", "");
+  if (route === null || subjects === null || groups === null) return;
+  // An empty list means "any", which is how the policy engine reads it.
+  const list = (value) =>
+    value.split(",").map((s) => s.trim()).filter((s) => s.length > 0);
+  mutate(
+    () => call("PUT", "/api/policies", {
+      policy: {
+        name: name,
+        effect: effect,
+        route: route.trim() ? route.trim() : null,
+        subjects: list(subjects),
+        groups: list(groups),
+      },
+    }),
+    "Policy saved."
+  );
+}
+
 async function removePolicy(name) {
   if (!window.confirm('Delete policy "' + name + '"?')) return;
   mutate(() => call("DELETE", "/api/policies", { name: name }), "Policy deleted.");
@@ -720,6 +769,7 @@ async function removePolicy(name) {
 $("reload").addEventListener("click", refresh);
 $("token").addEventListener("change", refresh);
 $("add-route").addEventListener("click", promptRoute);
+$("add-policy").addEventListener("click", promptPolicy);
 refresh();
 </script>
 </body>
