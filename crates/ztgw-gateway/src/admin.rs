@@ -386,10 +386,7 @@ async fn read_json<T: serde::de::DeserializeOwned>(
     req: Request<Incoming>,
 ) -> std::result::Result<T, Error> {
     // Refuse an oversized body from its declared length before reading a byte
-    // of it. `Limited` below is the backstop that still bounds a chunked
-    // request declaring no length, but only this path can answer 413: by the
-    // time `Limited` fires the transport has already failed and the best it
-    // can report is a 500.
+    // of it, so the common case costs nothing at all.
     if let Some(declared) = req.headers().get(header::CONTENT_LENGTH)
         && declared
             .to_str()
@@ -400,13 +397,21 @@ async fn read_json<T: serde::de::DeserializeOwned>(
         return Err(Error::BodyTooLarge);
     }
     let limited = http_body_util::Limited::new(req.into_body(), MAX_BODY_BYTES);
-    // The backstop cannot tell an over-long body from a transport failure —
-    // `Limited` reports both as one boxed error — so this stays a 500. The
-    // content-length check above is what makes the common case answer 413.
-    let collected = limited
-        .collect()
-        .await
-        .map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?;
+    // `Limited` bounds a chunked request that declares no length, and although
+    // it boxes its errors the length-limit error is still recoverable from the
+    // box. So an over-long body answers 413 however it was framed, and only a
+    // genuine transport failure is a 500.
+    let collected = match limited.collect().await {
+        Ok(collected) => collected,
+        Err(e) => {
+            if e.downcast_ref::<http_body_util::LengthLimitError>()
+                .is_some()
+            {
+                return Err(Error::BodyTooLarge);
+            }
+            return Err(Error::Io(std::io::Error::other(e.to_string())));
+        }
+    };
     let bytes = collected.to_bytes();
     Ok(serde_json::from_slice(&bytes)?)
 }

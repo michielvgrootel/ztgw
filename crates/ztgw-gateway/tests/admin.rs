@@ -445,6 +445,92 @@ async fn an_oversized_body_is_refused_as_too_large() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// The same refusal when the request declares no length at all.
+///
+/// Framed by hand as `Transfer-Encoding: chunked`, because hyper's client
+/// derives Content-Length from any body it can size and would otherwise
+/// exercise the check above rather than this one.
+#[tokio::test]
+async fn an_oversized_chunked_body_is_also_refused_as_too_large() {
+    let config = config_for(Some(TOKEN));
+    let path = temp_config(&config);
+    let (addr, gw) = spawn_admin(config, Some(path.clone())).await;
+
+    let filler = "x".repeat(300 * 1024);
+    let payload = format!(r#"{{"route":{{"name":"big","upstream":"{filler}"}}}}"#);
+
+    let (status, _) = chunked_call(addr, &payload).await;
+
+    assert_eq!(
+        status,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "a chunked oversized body must be refused on its size too, not a 500"
+    );
+    assert_eq!(
+        gw.config().routes.len(),
+        1,
+        "the oversized body must not land"
+    );
+
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Send one hand-framed chunked request and return the response status and body.
+///
+/// The plane stops reading once the body passes its limit and answers, so the
+/// write is usually cut short part-way. That is expected and deliberately
+/// ignored: the response is already on the wire, and a client that kept
+/// writing would only ever see a reset.
+async fn chunked_call(addr: std::net::SocketAddr, payload: &str) -> (StatusCode, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut request = format!(
+        "PUT /api/routes HTTP/1.1\r\n\
+         host: {addr}\r\n\
+         authorization: Bearer {TOKEN}\r\n\
+         content-type: application/json\r\n\
+         transfer-encoding: chunked\r\n\
+         \r\n"
+    )
+    .into_bytes();
+    request.extend_from_slice(format!("{:x}\r\n", payload.len()).as_bytes());
+    request.extend_from_slice(payload.as_bytes());
+    request.extend_from_slice(b"\r\n0\r\n\r\n");
+
+    let _ = stream.write_all(&request).await;
+
+    // Read until the header block arrives; the response itself is small.
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let read =
+            tokio::time::timeout(std::time::Duration::from_secs(10), stream.read(&mut chunk))
+                .await
+                .expect("the admin plane never answered")
+                .expect("the connection failed while reading the response");
+        if read == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..read]);
+        if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+            break;
+        }
+    }
+
+    let text = String::from_utf8_lossy(&buf).to_string();
+    let code = text
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    (StatusCode::from_u16(code).unwrap(), text)
+}
+
 /// Saving must not widen the permissions of the configuration file.
 ///
 /// `rename` installs the temporary file's inode, and with it the temporary
