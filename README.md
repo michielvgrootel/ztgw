@@ -557,6 +557,7 @@ The build is gated, not just checked:
 | `cargo fmt --check` | Formatting |
 | `cargo clippy -D warnings` | Plus `unwrap_used`, `expect_used`, `panic`, `indexing_slicing` in shipped code |
 | `cargo test --locked` | 166 tests; `--locked` fails if `Cargo.lock` drifted |
+| `node crates/ztgw-gateway/tests/dashboard.mjs` | The embedded dashboard's client logic, which `cargo test` cannot see |
 | `cargo doc -D warnings` | Broken intra-doc links |
 | `cargo deny check` | Advisories, licences, banned crates, sources |
 | `cargo audit` | RustSec advisories against the locked tree |
@@ -565,3 +566,22 @@ The build is gated, not just checked:
 `unsafe_code` is denied workspace-wide, so first-party code cannot contain an
 `unsafe` block. The rationale and the two violations it surfaced are recorded
 in [ADR 0003](docs/adr/0003-memory-safety-and-restriction-lints.md).
+
+## Dashboard checks
+
+The dashboard is one `<script>` embedded in `admin.rs` as a raw string, so
+`cargo test` cannot see it — to the compiler the JavaScript is inert bytes. Its
+client-side logic had no test at all until this existed, and the two bugs that
+hid there were both silent: a form that dropped a route's `host` matcher when
+the operator edited an unrelated field, and a save that sent no `If-Match`,
+which the plane now refuses outright.
+
+```sh
+node crates/ztgw-gateway/tests/dashboard.mjs
+```
+
+It extracts the script, runs it against a stubbed DOM and a stubbed `fetch`, and
+drives it the way a browser would: the `If-Match` every write carries, what the
+page does after a `409`, and every value the route and policy forms pre-fill.
+Node builtins only — no dependencies, no `package.json`, nothing to install —
+which is why it is a CI step rather than a cargo test.
