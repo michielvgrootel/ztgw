@@ -67,6 +67,10 @@ pub struct AdminState {
     /// Serializes read-modify-write cycles, so two concurrent edits cannot
     /// interleave and silently drop one another's change.
     write_lock: tokio::sync::Mutex<()>,
+    /// Bumped on every applied change. A write must name the revision it read,
+    /// which is what stops a stale page from reverting a field it never meant
+    /// to touch. See `apply`.
+    revision: std::sync::atomic::AtomicU64,
 }
 
 impl AdminState {
@@ -90,7 +94,17 @@ impl AdminState {
             token,
             config_path,
             write_lock: tokio::sync::Mutex::new(()),
+            revision: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    /// The revision a client must send back to write against this state.
+    pub fn revision(&self) -> u64 {
+        self.current_revision()
+    }
+
+    fn current_revision(&self) -> u64 {
+        self.revision.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Whether a credential is configured.
@@ -208,14 +222,22 @@ impl AdminState {
     /// is validated, the validated copy is written to disk, and only then is it
     /// installed. A change that does not validate, or that cannot be persisted,
     /// never reaches the running gateway.
-    fn apply(&self, change: impl FnOnce(&mut Config)) -> Result<Arc<Config>> {
+    ///
+    /// `expected` is the revision the caller read. The comparison happens *under
+    /// the lock*, which is the part that matters: checking it beforehand would
+    /// leave a window in which another writer could land between the check and
+    /// the write, recreating exactly the lost update this exists to prevent. A
+    /// mismatch is refused with [`Error::Stale`] and nothing is written, so a
+    /// page built from an older view cannot revert a field it never mentioned.
+    fn apply(&self, expected: u64, change: impl FnOnce(&mut Config)) -> Result<(Arc<Config>, u64)> {
         // Held across the whole cycle so two editors cannot interleave and lose
         // a write.
-        let _guard = self.write_lock.try_lock();
-        let _guard = match _guard {
-            Ok(guard) => guard,
-            Err(_) => return Err(Error::Busy),
-        };
+        let _guard = self.write_lock.try_lock().map_err(|_| Error::Busy)?;
+
+        let current = self.current_revision();
+        if current != expected {
+            return Err(Error::Stale { expected, current });
+        }
 
         let mut next = Arc::unwrap_or_clone(self.gateway.config());
         change(&mut next);
@@ -226,12 +248,17 @@ impl AdminState {
 
         self.persist(&next)?;
         self.gateway.replace_config(next.clone());
+        let next_revision = self
+            .revision
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
         info!(
             routes = next.routes.len(),
             policies = next.policies.len(),
+            revision = next_revision,
             "configuration updated through the admin plane"
         );
-        Ok(Arc::new(next))
+        Ok((Arc::new(next), next_revision))
     }
 }
 
@@ -263,23 +290,36 @@ pub struct ConfigView {
     pub writable: bool,
     /// Whether edits are written to disk or held in memory only.
     pub persisted: bool,
+    /// Which version of the configuration this is. A write sends it back as
+    /// `If-Match`; a mismatch means something else changed first.
+    pub revision: u64,
 }
 
 impl AdminState {
     /// The current configuration, shaped for the API.
     pub fn view(&self) -> ConfigView {
         let config = self.gateway.config();
+        self.view_from(&config, self.current_revision())
+    }
+
+    /// Shape a configuration and a known revision for the API.
+    ///
+    /// Takes the revision explicitly so a write can report the version its own
+    /// change produced, rather than re-reading a counter another thread may
+    /// have already advanced.
+    fn view_from(&self, config: &Config, revision: u64) -> ConfigView {
         ConfigView {
             routes: config.routes.clone(),
             policies: config.policies.clone(),
             writable: self.is_writable(),
             persisted: self.config_path.is_some(),
+            revision,
         }
     }
 
     /// Insert or replace a route by name.
-    pub fn put_route(&self, route: Route) -> Result<ConfigView> {
-        self.apply(|config| {
+    pub fn put_route(&self, expected: u64, route: Route) -> Result<ConfigView> {
+        let (config, revision) = self.apply(expected, |config| {
             match config.routes.iter_mut().position(|r| r.name == route.name) {
                 Some(_) => {
                     // `indexing_slicing` is denied, and a positional replace
@@ -296,21 +336,21 @@ impl AdminState {
                 None => config.routes.push(route.clone()),
             }
         })?;
-        Ok(self.view())
+        Ok(self.view_from(&config, revision))
     }
 
     /// Remove a route by name.
-    pub fn delete_route(&self, name: &str) -> Result<ConfigView> {
-        self.apply(|config| {
+    pub fn delete_route(&self, expected: u64, name: &str) -> Result<ConfigView> {
+        let (config, revision) = self.apply(expected, |config| {
             config.routes.retain(|r| r.name != name);
         })?;
-        Ok(self.view())
+        Ok(self.view_from(&config, revision))
     }
 
     /// Insert or replace a policy by name.
-    pub fn put_policy(&self, policy: PolicyConfig) -> Result<ConfigView> {
-        self.apply(
-            |config| match config.policies.iter().position(|p| p.name == policy.name) {
+    pub fn put_policy(&self, expected: u64, policy: PolicyConfig) -> Result<ConfigView> {
+        let (config, revision) = self.apply(expected, |config| {
+            match config.policies.iter().position(|p| p.name == policy.name) {
                 Some(_) => {
                     let mut next = std::mem::take(&mut config.policies);
                     for slot in next.iter_mut() {
@@ -321,17 +361,17 @@ impl AdminState {
                     config.policies = next;
                 }
                 None => config.policies.push(policy.clone()),
-            },
-        )?;
-        Ok(self.view())
+            }
+        })?;
+        Ok(self.view_from(&config, revision))
     }
 
     /// Remove a policy by name.
-    pub fn delete_policy(&self, name: &str) -> Result<ConfigView> {
-        self.apply(|config| {
+    pub fn delete_policy(&self, expected: u64, name: &str) -> Result<ConfigView> {
+        let (config, revision) = self.apply(expected, |config| {
             config.policies.retain(|p| p.name != name);
         })?;
-        Ok(self.view())
+        Ok(self.view_from(&config, revision))
     }
 }
 
@@ -343,12 +383,30 @@ impl AdminState {
 fn status_for(error: &Error) -> StatusCode {
     match error {
         Error::ReadOnly => StatusCode::FORBIDDEN,
-        Error::Busy => StatusCode::CONFLICT,
+        Error::Busy | Error::Stale { .. } => StatusCode::CONFLICT,
+        Error::IfMatchRequired => StatusCode::PRECONDITION_REQUIRED,
+        Error::BadIfMatch => StatusCode::BAD_REQUEST,
         Error::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         Error::NotPersistable => StatusCode::INTERNAL_SERVER_ERROR,
         Error::Config(_) | Error::Json(_) => StatusCode::BAD_REQUEST,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
+}
+
+/// Read the revision a write claims to be based on.
+///
+/// Only a single strong or weak entity tag is accepted; `*` and tag lists are
+/// rejected rather than honoured. `*` would mean "apply regardless", which is
+/// the one thing this header exists to prevent, and a list would leave the
+/// caller guessing which of several revisions the plane compared against.
+fn parse_if_match(raw: &str) -> Option<u64> {
+    let value = raw.trim();
+    let value = value.strip_prefix("W/").unwrap_or(value);
+    let value = value.trim();
+    if value.len() < 2 || !value.starts_with('"') || !value.ends_with('"') {
+        return None;
+    }
+    value[1..value.len() - 1].parse().ok()
 }
 
 /// Build a JSON response from any serializable value.
@@ -460,6 +518,28 @@ pub async fn handle(state: Arc<AdminState>, req: Request<Incoming>) -> Response<
         return error_response(&Error::ReadOnly);
     }
 
+    // A write must name the revision it is based on, and the header is required
+    // rather than advisory. An optional guard is a guard that gets dropped, and
+    // the failure it prevents is silent by definition: a page built from an old
+    // view reverts every field the operator did not touch, including a `host`
+    // matcher, and reports success. Requiring it makes the guarantee one the
+    // server owns instead of one the client happens to remember.
+    let expected = if is_write {
+        match parts
+            .headers
+            .get(header::IF_MATCH)
+            .and_then(|v| v.to_str().ok())
+        {
+            None => return error_response(&Error::IfMatchRequired),
+            Some(raw) => match parse_if_match(raw) {
+                Some(revision) => revision,
+                None => return error_response(&Error::BadIfMatch),
+            },
+        }
+    } else {
+        0
+    };
+
     let req = Request::from_parts(parts, body);
 
     let result = match (method.as_str(), path.as_str()) {
@@ -467,30 +547,38 @@ pub async fn handle(state: Arc<AdminState>, req: Request<Incoming>) -> Response<
         ("PUT", "/api/routes") => {
             let parsed: std::result::Result<RouteRequest, Error> = read_json(req).await;
             match parsed {
-                Ok(body) => state.put_route(body.route),
+                Ok(body) => state.put_route(expected, body.route),
                 Err(e) => Err(e),
             }
         }
         ("DELETE", "/api/routes") => match read_json::<NameRequest>(req).await {
-            Ok(body) => state.delete_route(&body.name),
+            Ok(body) => state.delete_route(expected, &body.name),
             Err(e) => Err(e),
         },
         ("PUT", "/api/policies") => match read_json::<PolicyRequest>(req).await {
-            Ok(body) => state.put_policy(body.policy),
+            Ok(body) => state.put_policy(expected, body.policy),
             Err(e) => Err(e),
         },
         ("DELETE", "/api/policies") => match read_json::<NameRequest>(req).await {
-            Ok(body) => state.delete_policy(&body.name),
+            Ok(body) => state.delete_policy(expected, &body.name),
             Err(e) => Err(e),
         },
         _ => return proxy::text_response(StatusCode::NOT_FOUND, "not found"),
     };
 
     match result {
-        Ok(view) => json_response(
-            StatusCode::OK,
-            &serde_json::to_value(view).unwrap_or_default(),
-        ),
+        Ok(view) => {
+            let mut response = json_response(
+                StatusCode::OK,
+                &serde_json::to_value(&view).unwrap_or_default(),
+            );
+            // Echo the revision so a client does not have to parse the body to
+            // find the one its next write should send.
+            if let Ok(tag) = header::HeaderValue::from_str(&format!("\"{}\"", view.revision)) {
+                response.headers_mut().insert(header::ETAG, tag);
+            }
+            response
+        }
         Err(e) => error_response(&e),
     }
 }
@@ -675,13 +763,23 @@ function render(routes, policies) {
 async function call(method, path, body) {
   const init = { method, headers: headers() };
   if (body !== undefined) init.body = JSON.stringify(body);
+  // A write names the revision it is based on. The plane refuses one built from
+  // an older view instead of silently reverting fields the operator never saw,
+  // which is the whole reason this header is required rather than optional.
+  if (method === "PUT" || method === "DELETE") {
+    init.headers["if-match"] = '"' + (lastView.revision || 0) + '"';
+  }
   const res = await fetch(path, init);
   const text = await res.text();
   let parsed = null;
   try { parsed = text ? JSON.parse(text) : null; } catch (_) { /* not JSON */ }
   if (!res.ok) {
     const message = parsed && parsed.error ? parsed.error : (text || res.status);
-    throw new Error(message);
+    const err = new Error(message);
+    // Carried so `mutate` can tell a conflict from a validation failure and
+    // reload after the former.
+    err.status = res.status;
+    throw err;
   }
   return parsed;
 }
@@ -689,8 +787,9 @@ async function call(method, path, body) {
 // The last view the page received. `promptRoute` and `promptPolicy` read it
 // back to pre-fill their prompts, and that is what makes editing an existing
 // entry safe: a write replaces the whole entry, so a form that started blank
-// would delete every field the operator did not retype.
-let lastView = { routes: [], policies: [] };
+// would delete every field the operator did not retype. Its `revision` is what
+// the next write sends as `If-Match`.
+let lastView = { routes: [], policies: [], revision: 0 };
 
 function adopt(view) {
   lastView = view;
@@ -712,6 +811,17 @@ async function mutate(fn, okMessage) {
     adopt(await fn());
     status(okMessage, "ok");
   } catch (e) {
+    // A 409 means somebody saved first, so this edit never landed. Reload before
+    // reporting it: the table then shows what is actually live, the next attempt
+    // carries the current revision, and the operator can re-enter their change
+    // against reality rather than against a view that is already wrong.
+    if (e.status === 409) {
+      try {
+        adopt(await call("GET", "/api/config"));
+      } catch (_) {
+        /* the conflict message below is more useful than this failure */
+      }
+    }
     status(e.message, "err");
   }
 }

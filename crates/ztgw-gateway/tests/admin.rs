@@ -78,6 +78,11 @@ async fn spawn_admin(
 }
 
 /// Issue one request against the admin plane and return status plus body.
+///
+/// A write must carry `If-Match`. Fetching the current revision here keeps the
+/// rest of the suite about what it is testing rather than about that header;
+/// the tests that exercise the guard itself pass an explicit revision through
+/// [`send`].
 async fn call(
     addr: std::net::SocketAddr,
     method: &str,
@@ -85,11 +90,44 @@ async fn call(
     token: Option<&str>,
     body: Option<&str>,
 ) -> (StatusCode, String) {
+    let if_match = if method == "PUT" || method == "DELETE" {
+        Some(format!("\"{}\"", current_revision(addr, token).await))
+    } else {
+        None
+    };
+    send(addr, method, path, token, body, if_match.as_deref()).await
+}
+
+/// The revision the plane is at, read the way a client reads it.
+///
+/// Falls back to `0` when the read is itself refused — an unauthenticated or
+/// wrong-token caller gets no view to read a revision from, and the write that
+/// follows will be refused by the same credential check regardless.
+async fn current_revision(addr: std::net::SocketAddr, token: Option<&str>) -> u64 {
+    let (_, body) = send(addr, "GET", "/api/config", token, None, None).await;
+    serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|view| view["revision"].as_u64())
+        .unwrap_or(0)
+}
+
+/// Issue one request, supplying an explicit `If-Match` or deliberately none.
+async fn send(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&str>,
+    if_match: Option<&str>,
+) -> (StatusCode, String) {
     let mut builder = Request::builder()
         .method(method)
         .uri(format!("http://{addr}{path}"));
     if let Some(token) = token {
         builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    if let Some(if_match) = if_match {
+        builder = builder.header("if-match", if_match);
     }
     let req = builder
         .body(Full::new(bytes::Bytes::copy_from_slice(
@@ -703,22 +741,26 @@ async fn a_route_write_replaces_the_whole_route() {
 
     let _ = std::fs::remove_file(&path);
 }
-/// Two editors and a stale page: the second save reverts the first, silently.
+/// A save based on an older revision is refused rather than applied.
 ///
-/// The write lock serializes saves that overlap in time, which is the narrow
-/// case. It cannot see a page loaded an hour ago. `apply` merges against the
-/// live config rather than the editor's view, so a save built from a stale read
-/// carries the old values for every field the editor did not touch — and those
-/// land as a replace. Every step returns 200 and nothing says otherwise,
-/// because `ConfigView` carries no revision for the client to compare against.
+/// This is the lost update the write lock never covered. Two editors load the
+/// same page; the first tightens a route to one host; the second saves an
+/// unrelated field from the view they loaded *before* that. Because a write
+/// replaces the whole entry, the second save would carry the first editor's
+/// older values for every field it did not touch — dropping the host matcher
+/// and reporting success. Naming the revision makes the plane refuse it instead,
+/// and the earlier edit survives.
 #[tokio::test]
-async fn a_save_from_a_stale_page_reverts_an_earlier_edit() {
+async fn a_stale_write_is_refused_rather_than_reverting_an_earlier_edit() {
     let config = config_for(Some(TOKEN));
     let path = temp_config(&config);
     let (addr, _gw) = spawn_admin(config, Some(path.clone())).await;
 
+    // The revision both editors would have loaded.
+    let stale = current_revision(addr, Some(TOKEN)).await;
+
     // Editor B tightens the route to a single host.
-    let (status, _) = call(
+    let (status, body) = call(
         addr,
         "PUT",
         "/api/routes",
@@ -729,19 +771,116 @@ async fn a_save_from_a_stale_page_reverts_an_earlier_edit() {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::OK, "body: {body}");
 
-    // Editor A loads the page afterwards, so the view they hold is current;
-    // the point of the next step is that a payload built from an *earlier*
-    // load repeats whatever that load saw.
+    // Editor A, still on the revision they loaded, saves the same route.
+    let (status, body) = send(
+        addr,
+        "PUT",
+        "/api/routes",
+        Some(TOKEN),
+        Some(
+            r#"{"route":{"name":"api","upstream":"http://127.0.0.1:8080",
+                "match":{"host":"tightened.example.test","path_prefix":"/api"}}}"#,
+        ),
+        Some(&format!("\"{stale}\"")),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "a write based on a stale revision must be refused: {body}"
+    );
+
     let (_, view) = call(addr, "GET", "/api/config", Some(TOKEN), None).await;
     assert!(
         view.contains("tightened.example.test"),
-        "the setup landed: {view}"
+        "B's host restriction must survive A's refused edit: {view}"
+    );
+    assert!(
+        !view.contains("http://127.0.0.1:8080"),
+        "A's refused edit must not have landed: {view}"
     );
 
-    // A's form was built before B saved, so it sends no host at all.
-    let (status, body) = call(
+    let _ = std::fs::remove_file(&path);
+}
+/// A write with no `If-Match` at all is refused.
+///
+/// The header is required rather than advisory on purpose. An optional guard is
+/// a guard that gets dropped, and the failure it prevents is silent: the plane
+/// would accept the write and revert fields the caller never mentioned. A caller
+/// that has not read the revision cannot know whether it is stale, so the only
+/// safe answer is to refuse.
+#[tokio::test]
+async fn a_write_without_if_match_is_refused() {
+    let config = config_for(Some(TOKEN));
+    let path = temp_config(&config);
+    let (addr, gw) = spawn_admin(config, Some(path.clone())).await;
+
+    let (status, body) = send(
+        addr,
+        "PUT",
+        "/api/routes",
+        Some(TOKEN),
+        Some(r#"{"route":{"name":"api","upstream":"http://127.0.0.1:8080"}}"#),
+        None,
+    )
+    .await;
+
+    assert_eq!(
+        status,
+        StatusCode::PRECONDITION_REQUIRED,
+        "a write must say which revision it is based on: {body}"
+    );
+    assert_eq!(gw.config().routes.len(), 1, "and nothing may land");
+
+    let _ = std::fs::remove_file(&path);
+}
+
+/// An `If-Match` that is not a revision is a malformed request, not a conflict.
+///
+/// `*` is rejected deliberately: in RFC terms it means "apply regardless", which
+/// is the one thing this header exists to prevent. Honouring it would hand any
+/// caller a way to opt out of the guard while still looking compliant.
+#[tokio::test]
+async fn a_malformed_if_match_is_refused_as_a_bad_request() {
+    let config = config_for(Some(TOKEN));
+    let path = temp_config(&config);
+    let (addr, _gw) = spawn_admin(config, Some(path.clone())).await;
+
+    for header in ["*", "\"abc\"", "3", "W/"] {
+        let (status, _) = send(
+            addr,
+            "PUT",
+            "/api/routes",
+            Some(TOKEN),
+            Some(r#"{"route":{"name":"api","upstream":"http://127.0.0.1:8080"}}"#),
+            Some(header),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "If-Match: {header} must be refused as malformed"
+        );
+    }
+
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A write at the current revision lands, advances the revision, and reports it.
+///
+/// The revision in the body is what lets a client chain writes; it has to
+/// describe the state this write produced, not the state before it.
+#[tokio::test]
+async fn a_write_at_the_current_revision_advances_the_revision() {
+    let config = config_for(Some(TOKEN));
+    let path = temp_config(&config);
+    let (addr, _gw) = spawn_admin(config, Some(path.clone())).await;
+
+    let before = current_revision(addr, Some(TOKEN)).await;
+
+    let (status, body) = send(
         addr,
         "PUT",
         "/api/routes",
@@ -750,23 +889,30 @@ async fn a_save_from_a_stale_page_reverts_an_earlier_edit() {
             r#"{"route":{"name":"api","upstream":"http://127.0.0.1:8080",
                 "match":{"path_prefix":"/api"}}}"#,
         ),
+        Some(&format!("\"{before}\"")),
     )
     .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+
+    let view: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(
-        status,
-        StatusCode::OK,
-        "nothing signalled a conflict: {body}"
+        view["revision"].as_u64(),
+        Some(before + 1),
+        "the body must report the revision this write produced"
     );
 
-    let (_, view) = call(addr, "GET", "/api/config", Some(TOKEN), None).await;
-    assert!(
-        !view.contains("tightened.example.test"),
-        "B's host restriction was reverted by A's unrelated edit: {view}"
-    );
-    assert!(
-        view.contains("http://127.0.0.1:8080"),
-        "A's own edit did land: {view}"
-    );
+    // The next write at the *old* revision is now stale, which is the property
+    // that makes the guard useful rather than decorative.
+    let (status, _) = send(
+        addr,
+        "PUT",
+        "/api/routes",
+        Some(TOKEN),
+        Some(r#"{"route":{"name":"api","upstream":"http://127.0.0.1:9090"}}"#),
+        Some(&format!("\"{before}\"")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "the old revision is spent");
 
     let _ = std::fs::remove_file(&path);
 }
@@ -844,8 +990,9 @@ async fn an_oversized_chunked_body_is_also_refused_as_too_large() {
 
     let filler = "x".repeat(300 * 1024);
     let payload = format!(r#"{{"route":{{"name":"big","upstream":"{filler}"}}}}"#);
+    let if_match = format!("\"{}\"", current_revision(addr, Some(TOKEN)).await);
 
-    let (status, _) = chunked_call(addr, &payload).await;
+    let (status, _) = chunked_call(addr, &payload, &if_match).await;
 
     assert_eq!(
         status,
@@ -867,7 +1014,11 @@ async fn an_oversized_chunked_body_is_also_refused_as_too_large() {
 /// write is usually cut short part-way. That is expected and deliberately
 /// ignored: the response is already on the wire, and a client that kept
 /// writing would only ever see a reset.
-async fn chunked_call(addr: std::net::SocketAddr, payload: &str) -> (StatusCode, String) {
+async fn chunked_call(
+    addr: std::net::SocketAddr,
+    payload: &str,
+    if_match: &str,
+) -> (StatusCode, String) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -876,6 +1027,7 @@ async fn chunked_call(addr: std::net::SocketAddr, payload: &str) -> (StatusCode,
          host: {addr}\r\n\
          authorization: Bearer {TOKEN}\r\n\
          content-type: application/json\r\n\
+         if-match: {if_match}\r\n\
          transfer-encoding: chunked\r\n\
          \r\n"
     )

@@ -82,15 +82,27 @@ control. Secrets are unaffected: `env:VAR` references are stored unresolved, so
 a save writes back the reference rather than the value.
 
 Saving is serialized by a lock, so two saves that overlap in time cannot
-interleave: the second gets a 409. That is a narrower guarantee than it sounds.
-The lock covers the write, not the read that preceded it, so it does nothing for
-a dashboard loaded minutes or hours earlier. `apply` merges against the live
-config rather than the editor's view, and a write replaces the whole entry, so a
-save built from a stale view reverts every field the editor did not touch —
-including a `host` matcher — and returns 200 without saying so. Nothing detects
-it: the response carries no revision for a client to compare against, so there
-is no basis on which the page could tell an operator their edit was based on
-somebody else's older view. Treat a long-open dashboard as a stale one.
+interleave: the second gets a 409. That guarantee alone is not enough, because
+the lock covers the write and not the read that preceded it — a dashboard loaded
+an hour ago saves a payload built from a view that has since moved, and because
+a write replaces the whole entry it would revert every field the editor did not
+touch, including a `host` matcher, while reporting success.
+
+So every change carries a revision. `ConfigView` reports one, each successful
+write advances it, and a write must name the revision it read as `If-Match`. The
+comparison happens *under the lock*, which is the part that matters: checking it
+beforehand would leave a window in which another writer lands between the check
+and the write, recreating the lost update. A missing header is `428`, a spent one
+is `409`, and neither writes anything.
+
+The header is required rather than advisory. An optional guard is a guard that
+gets dropped, and the failure it prevents is silent by definition — the caller
+would see a 200 and a table that quietly lost a field. `*` is rejected even
+though RFC 9110 defines it, because "apply regardless" is the one thing this
+exists to prevent and honouring it would let a caller opt out while looking
+compliant. The cost is real: a client that does not read the revision cannot
+write at all, and the dashboard now reloads and asks the operator to re-enter
+their change after a conflict.
 
 The dashboard is plain HTML and vanilla JavaScript with no build step and no
 third-party assets, because the admin plane should work on an isolated

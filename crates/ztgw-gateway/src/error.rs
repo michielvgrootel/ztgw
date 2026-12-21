@@ -45,6 +45,18 @@ pub enum Error {
     #[error("another configuration change is in progress; retry")]
     Busy,
 
+    /// A write arrived without the `If-Match` header naming its revision.
+    #[error("a write must send If-Match with the revision from GET /api/config")]
+    IfMatchRequired,
+
+    /// A write's `If-Match` header was not a revision this plane can compare.
+    #[error("If-Match must name a revision, for example \"3\"")]
+    BadIfMatch,
+
+    /// A write was based on a revision that is no longer current.
+    #[error("the configuration changed since revision {expected}; reload and re-apply")]
+    Stale { expected: u64, current: u64 },
+
     /// A mutation was attempted on a read-only admin plane.
     #[error("this admin plane is read-only: set server.admin_token to enable writes")]
     ReadOnly,

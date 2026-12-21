@@ -277,8 +277,14 @@ curl -s http://127.0.0.1:9090/api/config
 curl -s -H "Authorization: Bearer $ZTGW_ADMIN_TOKEN" \
      http://127.0.0.1:9090/api/config
 
+# A write names the revision it is based on, so read one first.
+REV=$(curl -s -H "Authorization: Bearer $ZTGW_ADMIN_TOKEN" \
+          http://127.0.0.1:9090/api/config \
+      | sed -n 's/.*"revision":\([0-9]*\).*/\1/p')
+
 curl -s -X PUT \
      -H "Authorization: Bearer $ZTGW_ADMIN_TOKEN" \
+     -H "If-Match: \"$REV\"" \
      -d '{"route":{"name":"internal","upstream":"http://127.0.0.1:3000",
           "match":{"path_prefix":"/internal"}}}' \
      http://127.0.0.1:9090/api/routes
@@ -314,12 +320,15 @@ keys — keep a copy under version control if the file is hand-maintained.
 Edits apply to new requests only; a request already in flight keeps the
 configuration it started with.
 
-> **A save replaces the entry it names, so reload before editing.** A dashboard
-> left open holds the view it loaded, and saving it reverts any field the
-> operator did not touch — including a route's `host` matcher — with no warning,
-> because the API exposes no revision to compare against. The lock only rejects
-> two saves that overlap in time, not one built on an older read. Press *Reload*
-> after somebody else has edited, and before you save.
+> **A write must say which revision it is based on.** `GET /api/config` returns a
+> `revision`, and every successful response also carries it as an `ETag`. Send it
+> back as `If-Match: "<n>"` and the change is applied only if nothing moved since
+> you read. A write with no header is refused with `428`; one naming a spent
+> revision with `409`; neither touches the running configuration. This is what
+> stops a dashboard left open from reverting a field the operator never meant to
+> edit — including a route's `host` matcher — after somebody else has saved. On a
+> `409` the dashboard reloads on its own and the operator re-enters the change
+> against what is actually live.
 
 ## Audit trail
 
@@ -398,7 +407,7 @@ ztgw-tls ─► ztgw-keyd
 does not need to name the sub-crates directly.
 
 ```sh
-cargo test                                  # 163 tests: unit, integration, e2e
+cargo test                                  # 166 tests: unit, integration, e2e
 cargo clippy --all-targets -- -D warnings   # must stay clean
 cargo fmt
 cargo doc --no-deps                         # broken doc links are errors in CI
@@ -547,7 +556,7 @@ The build is gated, not just checked:
 | --- | --- |
 | `cargo fmt --check` | Formatting |
 | `cargo clippy -D warnings` | Plus `unwrap_used`, `expect_used`, `panic`, `indexing_slicing` in shipped code |
-| `cargo test --locked` | 163 tests; `--locked` fails if `Cargo.lock` drifted |
+| `cargo test --locked` | 166 tests; `--locked` fails if `Cargo.lock` drifted |
 | `cargo doc -D warnings` | Broken intra-doc links |
 | `cargo deny check` | Advisories, licences, banned crates, sources |
 | `cargo audit` | RustSec advisories against the locked tree |
