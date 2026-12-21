@@ -314,6 +314,13 @@ keys — keep a copy under version control if the file is hand-maintained.
 Edits apply to new requests only; a request already in flight keeps the
 configuration it started with.
 
+> **A save replaces the entry it names, so reload before editing.** A dashboard
+> left open holds the view it loaded, and saving it reverts any field the
+> operator did not touch — including a route's `host` matcher — with no warning,
+> because the API exposes no revision to compare against. The lock only rejects
+> two saves that overlap in time, not one built on an older read. Press *Reload*
+> after somebody else has edited, and before you save.
+
 ## Audit trail
 
 One JSON line per request, written to stdout or `--audit-log`:
@@ -391,7 +398,7 @@ ztgw-tls ─► ztgw-keyd
 does not need to name the sub-crates directly.
 
 ```sh
-cargo test                                  # 162 tests: unit, integration, e2e
+cargo test                                  # 163 tests: unit, integration, e2e
 cargo clippy --all-targets -- -D warnings   # must stay clean
 cargo fmt
 cargo doc --no-deps                         # broken doc links are errors in CI
@@ -540,7 +547,7 @@ The build is gated, not just checked:
 | --- | --- |
 | `cargo fmt --check` | Formatting |
 | `cargo clippy -D warnings` | Plus `unwrap_used`, `expect_used`, `panic`, `indexing_slicing` in shipped code |
-| `cargo test --locked` | 162 tests; `--locked` fails if `Cargo.lock` drifted |
+| `cargo test --locked` | 163 tests; `--locked` fails if `Cargo.lock` drifted |
 | `cargo doc -D warnings` | Broken intra-doc links |
 | `cargo deny check` | Advisories, licences, banned crates, sources |
 | `cargo audit` | RustSec advisories against the locked tree |

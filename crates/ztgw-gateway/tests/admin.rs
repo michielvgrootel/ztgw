@@ -703,6 +703,73 @@ async fn a_route_write_replaces_the_whole_route() {
 
     let _ = std::fs::remove_file(&path);
 }
+/// Two editors and a stale page: the second save reverts the first, silently.
+///
+/// The write lock serializes saves that overlap in time, which is the narrow
+/// case. It cannot see a page loaded an hour ago. `apply` merges against the
+/// live config rather than the editor's view, so a save built from a stale read
+/// carries the old values for every field the editor did not touch — and those
+/// land as a replace. Every step returns 200 and nothing says otherwise,
+/// because `ConfigView` carries no revision for the client to compare against.
+#[tokio::test]
+async fn a_save_from_a_stale_page_reverts_an_earlier_edit() {
+    let config = config_for(Some(TOKEN));
+    let path = temp_config(&config);
+    let (addr, _gw) = spawn_admin(config, Some(path.clone())).await;
+
+    // Editor B tightens the route to a single host.
+    let (status, _) = call(
+        addr,
+        "PUT",
+        "/api/routes",
+        Some(TOKEN),
+        Some(
+            r#"{"route":{"name":"api","upstream":"http://127.0.0.1:9",
+                "match":{"host":"tightened.example.test","path_prefix":"/api"}}}"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Editor A loads the page afterwards, so the view they hold is current;
+    // the point of the next step is that a payload built from an *earlier*
+    // load repeats whatever that load saw.
+    let (_, view) = call(addr, "GET", "/api/config", Some(TOKEN), None).await;
+    assert!(
+        view.contains("tightened.example.test"),
+        "the setup landed: {view}"
+    );
+
+    // A's form was built before B saved, so it sends no host at all.
+    let (status, body) = call(
+        addr,
+        "PUT",
+        "/api/routes",
+        Some(TOKEN),
+        Some(
+            r#"{"route":{"name":"api","upstream":"http://127.0.0.1:8080",
+                "match":{"path_prefix":"/api"}}}"#,
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "nothing signalled a conflict: {body}"
+    );
+
+    let (_, view) = call(addr, "GET", "/api/config", Some(TOKEN), None).await;
+    assert!(
+        !view.contains("tightened.example.test"),
+        "B's host restriction was reverted by A's unrelated edit: {view}"
+    );
+    assert!(
+        view.contains("http://127.0.0.1:8080"),
+        "A's own edit did land: {view}"
+    );
+
+    let _ = std::fs::remove_file(&path);
+}
 
 #[tokio::test]
 async fn a_token_without_a_config_file_leaves_the_plane_read_only() {

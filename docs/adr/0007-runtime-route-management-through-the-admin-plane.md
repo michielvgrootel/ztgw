@@ -81,8 +81,16 @@ a parsed structure; the README tells operators to keep the file under version
 control. Secrets are unaffected: `env:VAR` references are stored unresolved, so
 a save writes back the reference rather than the value.
 
-Saving is serialized by a lock, and a second concurrent edit gets a 409 rather
-than a lost update.
+Saving is serialized by a lock, so two saves that overlap in time cannot
+interleave: the second gets a 409. That is a narrower guarantee than it sounds.
+The lock covers the write, not the read that preceded it, so it does nothing for
+a dashboard loaded minutes or hours earlier. `apply` merges against the live
+config rather than the editor's view, and a write replaces the whole entry, so a
+save built from a stale view reverts every field the editor did not touch —
+including a `host` matcher — and returns 200 without saying so. Nothing detects
+it: the response carries no revision for a client to compare against, so there
+is no basis on which the page could tell an operator their edit was based on
+somebody else's older view. Treat a long-open dashboard as a stale one.
 
 The dashboard is plain HTML and vanilla JavaScript with no build step and no
 third-party assets, because the admin plane should work on an isolated
