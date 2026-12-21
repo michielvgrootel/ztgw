@@ -623,9 +623,13 @@ function button(label, cls, onClick) {
   b.addEventListener("click", onClick);
   return b;
 }
+// The posture keys, in the order `PostureRequirement` declares them. Both the
+// table and the policy form read this one list, so the columns they show and
+// the keys they accept cannot drift apart.
+const POSTURE_KEYS = ["managed_device", "disk_encrypted", "mfa", "compliant"];
+
 function postureText(require) {
-  const on = ["managed_device", "disk_encrypted", "mfa", "compliant"]
-    .filter((k) => require && require[k]);
+  const on = POSTURE_KEYS.filter((k) => require && require[k]);
   return on.length ? on.join(", ") : "—";
 }
 
@@ -743,10 +747,30 @@ function promptPolicy() {
   const route = window.prompt("Route this applies to (blank for any)", "");
   const subjects = window.prompt("Subjects, comma separated (blank for any)", "");
   const groups = window.prompt("Groups, comma separated (blank for any)", "");
-  if (route === null || subjects === null || groups === null) return;
+  const posture = window.prompt(
+    "Require, comma separated (blank for none):\n" + POSTURE_KEYS.join(", "),
+    ""
+  );
+  if (route === null || subjects === null || groups === null || posture === null) {
+    return;
+  }
   // An empty list means "any", which is how the policy engine reads it.
   const list = (value) =>
     value.split(",").map((s) => s.trim()).filter((s) => s.length > 0);
+  const wanted = list(posture);
+  // Posture is the one field where a typo makes the rule *more* permissive, so
+  // an unrecognised key is refused rather than dropped. Silently ignoring
+  // "mfa2" would install an allow that demands less than the operator asked
+  // for, and the table would render it as though nothing had been requested.
+  const unknown = wanted.filter((key) => POSTURE_KEYS.indexOf(key) === -1);
+  if (unknown.length > 0) {
+    status(
+      "Unknown posture requirement: " + unknown.join(", ") +
+        ". Valid: " + POSTURE_KEYS.join(", "),
+      "err"
+    );
+    return;
+  }
   mutate(
     () => call("PUT", "/api/policies", {
       policy: {
@@ -755,10 +779,25 @@ function promptPolicy() {
         route: route.trim() ? route.trim() : null,
         subjects: list(subjects),
         groups: list(groups),
+        // Always sent, so clearing the field clears the posture rather than
+        // leaving whatever the policy already had in place.
+        require: postureFrom(wanted),
       },
     }),
     "Policy saved."
   );
+}
+
+// Turn the accepted keys into a `PostureRequirement`, in declaration order so
+// the JSON reads the same as the config file.
+function postureFrom(wanted) {
+  const on = (key) => wanted.indexOf(key) !== -1;
+  return {
+    managed_device: on("managed_device"),
+    disk_encrypted: on("disk_encrypted"),
+    mfa: on("mfa"),
+    compliant: on("compliant"),
+  };
 }
 
 async function removePolicy(name) {

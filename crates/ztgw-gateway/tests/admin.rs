@@ -494,7 +494,8 @@ async fn a_policy_can_be_added_and_removed() {
 /// `PolicyConfig` denies unknown fields, so a mismatch between what the page
 /// sends and what the plane accepts would not fail any other test — it would
 /// just make the button return an error an operator only sees in the banner.
-/// The page also omits `require`, which only works because the field defaults.
+/// The posture object is asserted field by field because the page builds it
+/// positionally, and a key it misspelled would deserialize as the default.
 #[tokio::test]
 async fn the_dashboard_policy_payload_is_accepted_and_round_trips() {
     let config = config_for(Some(TOKEN));
@@ -508,7 +509,9 @@ async fn the_dashboard_policy_payload_is_accepted_and_round_trips() {
         Some(TOKEN),
         Some(
             r#"{"policy":{"name":"contractors","effect":"deny","route":"api",
-                "subjects":[],"groups":["contractors"]}}"#,
+                "subjects":[],"groups":["contractors"],
+                "require":{"managed_device":false,"disk_encrypted":false,
+                           "mfa":true,"compliant":false}}}"#,
         ),
     )
     .await;
@@ -540,8 +543,51 @@ async fn the_dashboard_policy_payload_is_accepted_and_round_trips() {
         "an empty subject list is omitted from the view, got {}",
         policy["subjects"]
     );
-    // `require` is not skipped, so it always arrives; the table renders the
-    // all-false default as an em dash.
+    assert_eq!(
+        policy["require"],
+        serde_json::json!({
+            "managed_device": false,
+            "disk_encrypted": false,
+            "mfa": true,
+            "compliant": false,
+        }),
+        "the posture the page asked for must survive the round trip exactly"
+    );
+    assert_eq!(gw.config().policies.len(), 2);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A policy that names no posture demands none.
+///
+/// The dashboard always sends an explicit `require`, so this path is only
+/// reached by a hand-written config or the API. It matters because the table
+/// renders the all-false default as an em dash: if the default ever became
+/// "demand everything", every policy in the file would silently tighten.
+#[tokio::test]
+async fn a_policy_without_a_posture_demand_nothing() {
+    let config = config_for(Some(TOKEN));
+    let path = temp_config(&config);
+    let (addr, _gw) = spawn_admin(config, Some(path.clone())).await;
+
+    let (status, body) = call(
+        addr,
+        "PUT",
+        "/api/policies",
+        Some(TOKEN),
+        Some(r#"{"policy":{"name":"plain","effect":"allow"}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+
+    let (_status, body) = call(addr, "GET", "/api/config", Some(TOKEN), None).await;
+    let view: Value = serde_json::from_str(&body).unwrap();
+    let policy = view["policies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "plain")
+        .unwrap_or_else(|| panic!("the policy did not come back: {body}"));
     assert_eq!(
         policy["require"],
         serde_json::json!({
@@ -549,10 +595,8 @@ async fn the_dashboard_policy_payload_is_accepted_and_round_trips() {
             "disk_encrypted": false,
             "mfa": false,
             "compliant": false,
-        }),
-        "an omitted posture must default to demanding nothing"
+        })
     );
-    assert_eq!(gw.config().policies.len(), 2);
 
     let _ = std::fs::remove_file(&path);
 }
