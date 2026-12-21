@@ -407,7 +407,7 @@ ztgw-tls ─► ztgw-keyd
 does not need to name the sub-crates directly.
 
 ```sh
-cargo test                                  # 166 tests: unit, integration, e2e
+cargo test                                  # 169 tests: unit, integration, e2e
 cargo clippy --all-targets -- -D warnings   # must stay clean
 cargo fmt
 cargo doc --no-deps                         # broken doc links are errors in CI
@@ -556,7 +556,7 @@ The build is gated, not just checked:
 | --- | --- |
 | `cargo fmt --check` | Formatting |
 | `cargo clippy -D warnings` | Plus `unwrap_used`, `expect_used`, `panic`, `indexing_slicing` in shipped code |
-| `cargo test --locked` | 166 tests; `--locked` fails if `Cargo.lock` drifted |
+| `cargo test --locked` | 169 tests; `--locked` fails if `Cargo.lock` drifted |
 | `node crates/ztgw-gateway/tests/dashboard.mjs` | The embedded dashboard's client logic, which `cargo test` cannot see |
 | `cargo doc -D warnings` | Broken intra-doc links |
 | `cargo deny check` | Advisories, licences, banned crates, sources |
@@ -585,3 +585,10 @@ drives it the way a browser would: the `If-Match` every write carries, what the
 page does after a `409`, and every value the route and policy forms pre-fill.
 Node builtins only — no dependencies, no `package.json`, nothing to install —
 which is why it is a CI step rather than a cargo test.
+
+That makes it a gate `cargo test` cannot see, which has its own failure mode:
+delete the CI job and everything stays green while client-side coverage quietly
+drops to zero. `tests/ci_wiring.rs` closes that gap without needing node — it
+asserts the workflow still names the harness, that the path it names exists,
+that node is pinned rather than inherited from the runner image, and that this
+README still says how to run the checks.
