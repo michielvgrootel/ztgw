@@ -38,10 +38,14 @@ ones in the stages a request passes through before it is forwarded:
   read that leaks the route table without it, a way to change `bind`,
   `[identity]`, `[server.tls]` or the rate limit through the API, a body that
   is buffered past the plane's limit, or a write that widens a route's `host`
-  matcher as a side effect of editing some other field. Note the plane is plain
-  HTTP with no TLS of its own, so it is expected to be bound to a private
-  interface — that is a documented deployment requirement rather than a
-  vulnerability in itself.
+  matcher as a side effect of editing some other field. The last of those has a
+  second route in: a write accepted at a revision the caller never read. The
+  `If-Match` requirement is what stops a client holding an old view from
+  silently reverting a `deny` policy or a tightened `host` matcher and reporting
+  success, so a way around it is a security regression rather than a usability
+  bug. Note the plane is plain HTTP with no TLS of its own, so it is expected to
+  be bound to a private interface — that is a documented deployment requirement
+  rather than a vulnerability in itself.
 
 Test only against a deployment you own or have explicit permission to test.
 
