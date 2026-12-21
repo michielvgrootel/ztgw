@@ -601,6 +601,45 @@ async fn a_policy_without_a_posture_demand_nothing() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// The plane refuses a posture key it does not know.
+///
+/// The dashboard checks the keys before posting, so that a typo is reported
+/// immediately instead of after a round trip. But that check is only a
+/// courtesy: the plane is what actually has to refuse, because the page is not
+/// the only client. `PostureRequirement` denies unknown fields, and this is the
+/// test that says so — if it ever stopped, a misspelled key would be dropped
+/// and the rule would install demanding *less* than the caller asked for.
+#[tokio::test]
+async fn an_unknown_posture_key_is_refused() {
+    let config = config_for(Some(TOKEN));
+    let path = temp_config(&config);
+    let (addr, gw) = spawn_admin(config, Some(path.clone())).await;
+
+    let (status, body) = call(
+        addr,
+        "PUT",
+        "/api/policies",
+        Some(TOKEN),
+        Some(
+            r#"{"policy":{"name":"typo","effect":"allow",
+                "require":{"mfa":true,"mfa2":true}}}"#,
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a misspelled posture key must be the caller's problem, body: {body}"
+    );
+    assert_eq!(
+        gw.config().policies.len(),
+        1,
+        "the policy must not land, in full or partially"
+    );
+
+    let _ = std::fs::remove_file(&path);
+}
+
 #[tokio::test]
 async fn a_token_without_a_config_file_leaves_the_plane_read_only() {
     // The gateway was started without a path, so there is nowhere to write an

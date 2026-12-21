@@ -759,9 +759,9 @@ function promptPolicy() {
     value.split(",").map((s) => s.trim()).filter((s) => s.length > 0);
   const wanted = list(posture);
   // Posture is the one field where a typo makes the rule *more* permissive, so
-  // an unrecognised key is refused rather than dropped. Silently ignoring
-  // "mfa2" would install an allow that demands less than the operator asked
-  // for, and the table would render it as though nothing had been requested.
+  // an unrecognised key is refused here rather than dropped. The plane refuses
+  // it as well — `PostureRequirement` denies unknown fields — but catching it
+  // in the form means the operator sees it before a round trip, not after.
   const unknown = wanted.filter((key) => POSTURE_KEYS.indexOf(key) === -1);
   if (unknown.length > 0) {
     status(
