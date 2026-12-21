@@ -686,11 +686,21 @@ async function call(method, path, body) {
   return parsed;
 }
 
+// The last view the page received. `promptRoute` and `promptPolicy` read it
+// back to pre-fill their prompts, and that is what makes editing an existing
+// entry safe: a write replaces the whole entry, so a form that started blank
+// would delete every field the operator did not retype.
+let lastView = { routes: [], policies: [] };
+
+function adopt(view) {
+  lastView = view;
+  writable = !!view.writable;
+  render(view.routes || [], view.policies || []);
+}
+
 async function refresh() {
   try {
-    const view = await call("GET", "/api/config");
-    writable = !!view.writable;
-    render(view.routes || [], view.policies || []);
+    adopt(await call("GET", "/api/config"));
     status("", "muted");
   } catch (e) {
     status(e.message, "err");
@@ -699,9 +709,7 @@ async function refresh() {
 
 async function mutate(fn, okMessage) {
   try {
-    const view = await fn();
-    writable = !!view.writable;
-    render(view.routes || [], view.policies || []);
+    adopt(await fn());
     status(okMessage, "ok");
   } catch (e) {
     status(e.message, "err");
@@ -711,16 +719,43 @@ async function mutate(fn, okMessage) {
 function promptRoute() {
   const name = window.prompt("Route name");
   if (!name) return;
-  const upstream = window.prompt("Upstream URL, e.g. http://127.0.0.1:3000");
+  // Pre-fill from the route being replaced. Every field the table shows has to
+  // be asked for, because a write replaces the whole route rather than merging
+  // into it: this form used to hardcode `strip_prefix: false` and never send
+  // `host` at all, so saving an upstream change also deleted the host matcher.
+  // That is the costly direction — a route pinned to one host becomes
+  // host-agnostic and starts answering for every Host header.
+  const current = lastView.routes.find((r) => r.name === name) || {};
+  const currentMatch = current.match || {};
+  const upstream = window.prompt(
+    "Upstream URL, e.g. http://127.0.0.1:3000",
+    current.upstream || ""
+  );
   if (!upstream) return;
-  const prefix = window.prompt("Path prefix (blank for none)", "");
+  const host = window.prompt("Host this matches (blank for any)", currentMatch.host || "");
+  const prefix = window.prompt(
+    "Path prefix (blank for none)",
+    currentMatch.path_prefix || ""
+  );
+  const strip = window.prompt(
+    "Strip the prefix before forwarding: yes or no",
+    current.strip_prefix ? "yes" : "no"
+  );
+  if (host === null || prefix === null || strip === null) return;
+  if (strip !== "yes" && strip !== "no") {
+    status('Strip must be "yes" or "no", got: ' + strip, "err");
+    return;
+  }
+  const match = {};
+  if (host.trim()) match.host = host.trim();
+  if (prefix.trim()) match.path_prefix = prefix.trim();
   mutate(
     () => call("PUT", "/api/routes", {
       route: {
         name: name,
         upstream: upstream,
-        strip_prefix: false,
-        match: prefix ? { path_prefix: prefix } : {},
+        strip_prefix: strip === "yes",
+        match: match,
       },
     }),
     "Route saved."
@@ -739,17 +774,31 @@ function promptPolicy() {
   // dereferenced, so a cancel has to abort rather than fall through.
   const name = window.prompt("Policy name");
   if (!name) return;
-  const effect = window.prompt("Effect: allow or deny", "allow");
+  // Pre-filled for the same reason as the route form: a write replaces the
+  // whole policy, so a blank form would clear the subjects, groups, route and
+  // posture of the rule being edited.
+  const current = lastView.policies.find((p) => p.name === name) || {};
+  const currentRequire = current.require || {};
+  const effect = window.prompt("Effect: allow or deny", current.effect || "allow");
   if (effect !== "allow" && effect !== "deny") {
     status('Effect must be "allow" or "deny", got: ' + effect, "err");
     return;
   }
-  const route = window.prompt("Route this applies to (blank for any)", "");
-  const subjects = window.prompt("Subjects, comma separated (blank for any)", "");
-  const groups = window.prompt("Groups, comma separated (blank for any)", "");
+  const route = window.prompt(
+    "Route this applies to (blank for any)",
+    current.route || ""
+  );
+  const subjects = window.prompt(
+    "Subjects, comma separated (blank for any)",
+    (current.subjects || []).join(", ")
+  );
+  const groups = window.prompt(
+    "Groups, comma separated (blank for any)",
+    (current.groups || []).join(", ")
+  );
   const posture = window.prompt(
     "Require, comma separated (blank for none):\n" + POSTURE_KEYS.join(", "),
-    ""
+    POSTURE_KEYS.filter((key) => currentRequire[key]).join(", ")
   );
   if (route === null || subjects === null || groups === null || posture === null) {
     return;

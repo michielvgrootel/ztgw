@@ -640,6 +640,70 @@ async fn an_unknown_posture_key_is_refused() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// A route write replaces the whole route, it does not merge into it.
+///
+/// This is the contract the dashboard has to respect, and it is the reason
+/// `promptRoute` has to ask for every field the table shows. A form that omits
+/// one is not leaving it alone: it is deleting it. Losing `host` is the
+/// dangerous direction, because a route restricted to one host becomes
+/// host-agnostic and starts answering for every `Host` header.
+#[tokio::test]
+async fn a_route_write_replaces_the_whole_route() {
+    let config = config_for(Some(TOKEN));
+    let path = temp_config(&config);
+    let (addr, gw) = spawn_admin(config, Some(path.clone())).await;
+
+    // The original, as it would appear in the config file.
+    let (status, _) = call(
+        addr,
+        "PUT",
+        "/api/routes",
+        Some(TOKEN),
+        Some(
+            r#"{"route":{"name":"api","upstream":"http://127.0.0.1:3000",
+                "strip_prefix":true,
+                "match":{"host":"api.example.test","path_prefix":"/api"}}}"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // A payload that names only the fields a partial form would send.
+    let (status, body) = call(
+        addr,
+        "PUT",
+        "/api/routes",
+        Some(TOKEN),
+        Some(
+            r#"{"route":{"name":"api","upstream":"http://127.0.0.1:4000",
+                "strip_prefix":false,"match":{"path_prefix":"/api"}}}"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+
+    let view: Value = serde_json::from_str(&body).unwrap();
+    let route = view["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "api")
+        .unwrap();
+    assert_eq!(
+        route["upstream"], "http://127.0.0.1:4000",
+        "the edit landed"
+    );
+    assert!(
+        route["match"].get("host").is_none(),
+        "the host matcher is gone, which widens the route: {}",
+        route["match"]
+    );
+    assert_eq!(route["strip_prefix"], false, "and the strip setting reset");
+    assert_eq!(gw.config().routes.len(), 1, "replaced, not appended");
+
+    let _ = std::fs::remove_file(&path);
+}
+
 #[tokio::test]
 async fn a_token_without_a_config_file_leaves_the_plane_read_only() {
     // The gateway was started without a path, so there is nowhere to write an

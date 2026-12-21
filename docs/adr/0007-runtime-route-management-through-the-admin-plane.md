@@ -33,6 +33,12 @@ The admin plane mutates `[[routes]]` and `[[policies]]` and nothing else.
   there is no field for `bind`, `[server.tls]`, `[identity]` or
   `[server.rate_limit]`. Immutability is structural rather than checked, so a
   client cannot send a change and have it silently ignored.
+- **A write replaces the whole entry.** `PUT /api/routes` with an existing name
+  overwrites that route rather than merging into it, so a payload that omits a
+  field clears it. This is deliberate — a merge would make "remove this matcher"
+  inexpressible — but it puts the burden on the client to send a complete entry,
+  and the dashboard's form asks for every field for that reason. Omitting `host`
+  is the dangerous case: it widens a route that was pinned to one host.
 - **Writes require `server.admin_token`.** Unset means the plane is read-only:
   health, metrics and the dashboard still work, every write is refused with 403.
   An unauthenticated endpoint that rewrites the route table of a Zero Trust

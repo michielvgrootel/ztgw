@@ -36,10 +36,12 @@ ones in the stages a request passes through before it is forwarded:
   too; with it unset the plane is read-only and every write is a 403. What a
   report here would look like: a write that succeeds without the credential, a
   read that leaks the route table without it, a way to change `bind`,
-  `[identity]`, `[server.tls]` or the rate limit through the API, or a body that
-  is buffered past the plane's limit. Note the plane is plain HTTP with no TLS
-  of its own, so it is expected to be bound to a private interface — that is a
-  documented deployment requirement rather than a vulnerability in itself.
+  `[identity]`, `[server.tls]` or the rate limit through the API, a body that
+  is buffered past the plane's limit, or a write that widens a route's `host`
+  matcher as a side effect of editing some other field. Note the plane is plain
+  HTTP with no TLS of its own, so it is expected to be bound to a private
+  interface — that is a documented deployment requirement rather than a
+  vulnerability in itself.
 
 Test only against a deployment you own or have explicit permission to test.
 

@@ -295,6 +295,14 @@ the dashboard cannot install a configuration the gateway would refuse to start
 with: deleting the last route, or a route a policy still references, is rejected
 with `400` and leaves the running configuration untouched.
 
+A write **replaces** the whole entry; it does not merge into it. A payload that
+omits `host` or `strip_prefix` clears them, so the example above is only safe
+for a route that does not exist yet — sent against an existing one it would drop
+those fields. Dropping `host` is the costly direction: a route pinned to one host
+becomes host-agnostic and starts answering for every `Host` header. The
+dashboard's form asks for every field the table shows and pre-fills it from the
+entry being edited, so accepting the defaults preserves what is already there.
+
 A change is written to the configuration file *before* it is installed in
 memory, and the write is a temporary file plus a rename. If the write fails the
 running configuration is unchanged, so memory and disk cannot diverge. The
@@ -383,7 +391,7 @@ ztgw-tls ─► ztgw-keyd
 does not need to name the sub-crates directly.
 
 ```sh
-cargo test                                  # 161 tests: unit, integration, e2e
+cargo test                                  # 162 tests: unit, integration, e2e
 cargo clippy --all-targets -- -D warnings   # must stay clean
 cargo fmt
 cargo doc --no-deps                         # broken doc links are errors in CI
@@ -532,7 +540,7 @@ The build is gated, not just checked:
 | --- | --- |
 | `cargo fmt --check` | Formatting |
 | `cargo clippy -D warnings` | Plus `unwrap_used`, `expect_used`, `panic`, `indexing_slicing` in shipped code |
-| `cargo test --locked` | 161 tests; `--locked` fails if `Cargo.lock` drifted |
+| `cargo test --locked` | 162 tests; `--locked` fails if `Cargo.lock` drifted |
 | `cargo doc -D warnings` | Broken intra-doc links |
 | `cargo deny check` | Advisories, licences, banned crates, sources |
 | `cargo audit` | RustSec advisories against the locked tree |
