@@ -488,6 +488,75 @@ async fn a_policy_can_be_added_and_removed() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// The exact payload the dashboard's "Add policy" button posts.
+///
+/// The button is the only thing in the repository that produces this shape, and
+/// `PolicyConfig` denies unknown fields, so a mismatch between what the page
+/// sends and what the plane accepts would not fail any other test — it would
+/// just make the button return an error an operator only sees in the banner.
+/// The page also omits `require`, which only works because the field defaults.
+#[tokio::test]
+async fn the_dashboard_policy_payload_is_accepted_and_round_trips() {
+    let config = config_for(Some(TOKEN));
+    let path = temp_config(&config);
+    let (addr, gw) = spawn_admin(config, Some(path.clone())).await;
+
+    let (status, body) = call(
+        addr,
+        "PUT",
+        "/api/policies",
+        Some(TOKEN),
+        Some(
+            r#"{"policy":{"name":"contractors","effect":"deny","route":"api",
+                "subjects":[],"groups":["contractors"]}}"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+
+    // Read it back through the same view the table is rendered from, so this
+    // covers the columns the page displays and not just the stored value.
+    let (status, body) = call(addr, "GET", "/api/config", Some(TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let view: Value = serde_json::from_str(&body).unwrap();
+    let policy = view["policies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "contractors")
+        .unwrap_or_else(|| panic!("the policy did not come back: {body}"));
+
+    assert_eq!(policy["effect"], "deny");
+    assert_eq!(policy["route"], "api");
+    assert_eq!(policy["groups"], serde_json::json!(["contractors"]));
+    // Empty lists are skipped on the wire rather than sent as `[]`, so the page
+    // reads `undefined` here and falls back to "any". Asserting the absence is
+    // the point: if that `skip_serializing_if` were ever dropped, the column
+    // would still read correctly, but a *different* change — one that renamed
+    // the key — would silently blank it, which is the bug this whole fix is
+    // about.
+    assert!(
+        policy.get("subjects").is_none(),
+        "an empty subject list is omitted from the view, got {}",
+        policy["subjects"]
+    );
+    // `require` is not skipped, so it always arrives; the table renders the
+    // all-false default as an em dash.
+    assert_eq!(
+        policy["require"],
+        serde_json::json!({
+            "managed_device": false,
+            "disk_encrypted": false,
+            "mfa": false,
+            "compliant": false,
+        }),
+        "an omitted posture must default to demanding nothing"
+    );
+    assert_eq!(gw.config().policies.len(), 2);
+
+    let _ = std::fs::remove_file(&path);
+}
+
 #[tokio::test]
 async fn a_token_without_a_config_file_leaves_the_plane_read_only() {
     // The gateway was started without a path, so there is nowhere to write an
