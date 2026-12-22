@@ -45,7 +45,13 @@ ones in the stages a request passes through before it is forwarded:
   success, so a way around it is a security regression rather than a usability
   bug. Note the plane is plain HTTP with no TLS of its own, so it is expected to
   be bound to a private interface — that is a documented deployment requirement
-  rather than a vulnerability in itself.
+  rather than a vulnerability in itself. Configuration changes made through the
+  plane are recorded in the audit stream as `config_change` lines, applied or
+  refused, naming the action, the target, the revision and the peer address. A
+  change that lands without leaving a line, or a line that misreports what
+  happened, is a report here too. Writes refused before authentication are
+  deliberately not recorded: the admin plane has no rate limiter, so a line per
+  refused request would be a way to fill the log.
 
 Test only against a deployment you own or have explicit permission to test.
 

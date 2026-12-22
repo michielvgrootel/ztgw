@@ -21,6 +21,44 @@ pub struct AuditRecord {
     pub duration_ms: u128,
 }
 
+/// The `event` value a [`ConfigAuditRecord`] carries.
+///
+/// A named constant rather than a literal at each use, because it is the only
+/// thing separating the two line shapes in one stream: a consumer that cannot
+/// tell them apart has to guess from the fields present.
+pub const CONFIG_CHANGE_EVENT: &str = "config_change";
+
+/// One admin-plane configuration change, emitted as a single JSON line.
+///
+/// Deliberately a separate type from [`AuditRecord`]. The two answer different
+/// questions — "was this caller allowed through" versus "what did somebody do
+/// to the route table" — and sharing one struct would either pad every request
+/// line with fields that mean nothing there, or force a change record to invent
+/// values for `route`, `subject` and `duration_ms`. The `event` field is what
+/// lets a consumer reading the single stream tell the two shapes apart.
+#[derive(Debug, Clone, Serialize)]
+pub struct ConfigAuditRecord {
+    /// Discriminates this line from a request decision in the same stream.
+    pub event: &'static str,
+    pub ts_ms: u64,
+    pub request_id: String,
+    /// Which operation: `put_route`, `delete_route`, `put_policy` or
+    /// `delete_policy`.
+    pub action: &'static str,
+    /// The route or policy the operation named.
+    pub target: String,
+    /// `applied`, or `refused` when the change did not land.
+    pub outcome: &'static str,
+    /// Why a refused change did not land. `None` when it was applied.
+    pub reason: Option<String>,
+    /// The revision the plane is at: the one this change produced when it was
+    /// applied, the current one when it was refused.
+    pub revision: u64,
+    /// Where the write arrived from, or `None` when no connection can be
+    /// attributed to it.
+    pub remote_addr: Option<String>,
+}
+
 /// Emits [`AuditRecord`]s as JSON lines.
 ///
 /// Writing is serialized through a mutex so concurrent requests cannot
@@ -45,7 +83,11 @@ impl Auditor {
 
     /// Emit one record. Write failures are swallowed: auditing must never
     /// take the gateway down, and the decision is already made by then.
-    pub fn emit(&self, record: &AuditRecord) {
+    ///
+    /// Generic over the record so a request decision and a configuration change
+    /// can share one writer and one stream. The two shapes are told apart by
+    /// the `event` field each carries, not by which method wrote it.
+    pub fn emit<T: Serialize>(&self, record: &T) {
         // Serialize outside the lock to keep the critical section short.
         let Ok(line) = serde_json::to_string(record) else {
             return;
@@ -194,6 +236,37 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(line)
                 .unwrap_or_else(|e| panic!("torn line {line:?}: {e}"));
         }
+    }
+
+    /// A configuration change is one line, and says what it is.
+    ///
+    /// The `event` field is the only thing distinguishing this shape from a
+    /// request decision sharing the same stream, so a record that lost it would
+    /// be indistinguishable from a request line to anything reading the log.
+    #[test]
+    fn a_configuration_change_is_one_line_and_names_itself() {
+        let (sink, _) = SharedSink::new();
+        Auditor::new(Box::new(sink.clone())).emit(&ConfigAuditRecord {
+            event: CONFIG_CHANGE_EVENT,
+            ts_ms: 1_700_000_000_000,
+            request_id: "req-1".to_string(),
+            action: "put_route",
+            target: "api".to_string(),
+            outcome: "applied",
+            reason: None,
+            revision: 4,
+            remote_addr: Some("127.0.0.1:5555".to_string()),
+        });
+
+        let emitted = sink.text();
+        assert_eq!(emitted.matches('\n').count(), 1, "one record, one line");
+        let value: serde_json::Value =
+            serde_json::from_str(emitted.trim()).expect("valid JSON line");
+        assert_eq!(value["event"], CONFIG_CHANGE_EVENT);
+        assert_eq!(value["action"], "put_route");
+        assert_eq!(value["target"], "api");
+        assert_eq!(value["outcome"], "applied");
+        assert!(value["reason"].is_null(), "an applied change has no reason");
     }
 
     #[test]

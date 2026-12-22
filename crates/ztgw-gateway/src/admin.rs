@@ -29,7 +29,22 @@
 //! installed in memory. If the write fails the running configuration is left
 //! untouched, so memory and disk cannot diverge. The write goes to a temporary
 //! file and is then renamed, which is atomic within a directory.
+//!
+//! ## Auditing
+//!
+//! Every write that gets past authentication is recorded in the audit stream as
+//! a `config_change` line, applied or refused — see [`ConfigAuditRecord`]. The
+//! refusal is the more interesting half: an applied change says what the route
+//! table now looks like, a refused one says somebody tried to change it and did
+//! not.
+//!
+//! Writes refused *at the door* are deliberately absent. The data plane can
+//! afford to log its denials because the rate limiter bounds what a flood
+//! costs; this plane has no limiter, so a line per unauthenticated write would
+//! be a line per request anybody who can reach the port can send, and a log an
+//! attacker can fill is a log that no longer says anything.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -40,9 +55,10 @@ use tracing::{info, warn};
 
 use ztgw_config::{Config, PolicyConfig, Route, resolve_secret};
 
+use crate::audit::{CONFIG_CHANGE_EVENT, ConfigAuditRecord, now_ms};
 use crate::error::{Error, Result};
 use crate::proxy::{self, GatewayBody};
-use crate::server::Gateway;
+use crate::server::{Gateway, request_id};
 
 /// Header the admin credential is presented in.
 const AUTHORIZATION: &str = "authorization";
@@ -317,60 +333,172 @@ impl AdminState {
         }
     }
 
+    /// Append one line to the audit stream describing an attempted change.
+    ///
+    /// Every write that carries a valid credential lands here, applied or
+    /// refused. The refusal is the more interesting of the two: an applied
+    /// change says what the route table now looks like, a refused one says
+    /// somebody — a stale dashboard, a misconfigured automation, or something
+    /// holding the admin credential — tried to change it and did not.
+    ///
+    /// A write refused at the door is deliberately absent, and the reason is
+    /// the missing rate limiter. The data plane can afford to record every
+    /// denied request because its limiter bounds what a flood costs; the admin
+    /// plane has no limiter at all, so recording a write from a caller that
+    /// never proved it held the credential would let anyone who can reach the
+    /// port fill the audit log and bury the changes that matter. A read-only
+    /// plane refuses every write, which makes that caller everyone. Only
+    /// somebody who passed authentication can write a line here.
+    fn record(
+        &self,
+        action: &'static str,
+        target: String,
+        outcome: &'static str,
+        reason: Option<String>,
+        revision: u64,
+        peer: Option<SocketAddr>,
+    ) {
+        self.gateway.auditor().emit(&ConfigAuditRecord {
+            event: CONFIG_CHANGE_EVENT,
+            ts_ms: now_ms(),
+            request_id: request_id(),
+            action,
+            target,
+            outcome,
+            reason,
+            revision,
+            remote_addr: peer.map(|addr| addr.to_string()),
+        });
+    }
+
+    /// Record a write that was refused before any change was attempted.
+    ///
+    /// The target is the endpoint that was written to rather than a route or
+    /// policy name: a body that will not parse, or an `If-Match` naming no
+    /// revision, is refused before the object it referred to has been read.
+    fn record_refused(
+        &self,
+        action: &'static str,
+        target: &str,
+        reason: &Error,
+        peer: Option<SocketAddr>,
+    ) {
+        self.record(
+            action,
+            target.to_string(),
+            "refused",
+            Some(reason.to_string()),
+            self.current_revision(),
+            peer,
+        );
+    }
+
+    /// Apply a change and record the attempt, whether it landed or not.
+    ///
+    /// Recording happens after [`Self::apply`] has returned, so the write lock
+    /// is already released and a slow audit writer cannot hold it. A refused
+    /// change is reported against the revision the plane is at *now*: for a
+    /// stale write that is the number showing how far behind the caller was,
+    /// which is the first thing an operator debugging a conflict wants to see.
+    fn apply_audited(
+        &self,
+        expected: u64,
+        action: &'static str,
+        target: String,
+        peer: Option<SocketAddr>,
+        change: impl FnOnce(&mut Config),
+    ) -> Result<(Arc<Config>, u64)> {
+        let outcome = self.apply(expected, change);
+        match &outcome {
+            Ok((_, revision)) => self.record(action, target, "applied", None, *revision, peer),
+            Err(error) => self.record_refused(action, &target, error, peer),
+        }
+        outcome
+    }
+
     /// Insert or replace a route by name.
-    pub fn put_route(&self, expected: u64, route: Route) -> Result<ConfigView> {
-        let (config, revision) = self.apply(expected, |config| {
-            match config.routes.iter_mut().position(|r| r.name == route.name) {
-                Some(_) => {
-                    // `indexing_slicing` is denied, and a positional replace
-                    // would need it; rebuilding the vec is cheaper to reason
-                    // about than to get wrong.
-                    let mut next = std::mem::take(&mut config.routes);
-                    for slot in next.iter_mut() {
-                        if slot.name == route.name {
-                            *slot = route.clone();
+    pub fn put_route(
+        &self,
+        expected: u64,
+        route: Route,
+        peer: Option<SocketAddr>,
+    ) -> Result<ConfigView> {
+        let target = route.name.clone();
+        let (config, revision) =
+            self.apply_audited(expected, "put_route", target, peer, |config| {
+                match config.routes.iter_mut().position(|r| r.name == route.name) {
+                    Some(_) => {
+                        // `indexing_slicing` is denied, and a positional replace
+                        // would need it; rebuilding the vec is cheaper to reason
+                        // about than to get wrong.
+                        let mut next = std::mem::take(&mut config.routes);
+                        for slot in next.iter_mut() {
+                            if slot.name == route.name {
+                                *slot = route.clone();
+                            }
                         }
+                        config.routes = next;
                     }
-                    config.routes = next;
+                    None => config.routes.push(route.clone()),
                 }
-                None => config.routes.push(route.clone()),
-            }
-        })?;
+            })?;
         Ok(self.view_from(&config, revision))
     }
 
     /// Remove a route by name.
-    pub fn delete_route(&self, expected: u64, name: &str) -> Result<ConfigView> {
-        let (config, revision) = self.apply(expected, |config| {
-            config.routes.retain(|r| r.name != name);
-        })?;
+    pub fn delete_route(
+        &self,
+        expected: u64,
+        name: &str,
+        peer: Option<SocketAddr>,
+    ) -> Result<ConfigView> {
+        let target = name.to_string();
+        let (config, revision) =
+            self.apply_audited(expected, "delete_route", target, peer, |config| {
+                config.routes.retain(|r| r.name != name);
+            })?;
         Ok(self.view_from(&config, revision))
     }
 
     /// Insert or replace a policy by name.
-    pub fn put_policy(&self, expected: u64, policy: PolicyConfig) -> Result<ConfigView> {
-        let (config, revision) = self.apply(expected, |config| {
-            match config.policies.iter().position(|p| p.name == policy.name) {
-                Some(_) => {
-                    let mut next = std::mem::take(&mut config.policies);
-                    for slot in next.iter_mut() {
-                        if slot.name == policy.name {
-                            *slot = policy.clone();
+    pub fn put_policy(
+        &self,
+        expected: u64,
+        policy: PolicyConfig,
+        peer: Option<SocketAddr>,
+    ) -> Result<ConfigView> {
+        let target = policy.name.clone();
+        let (config, revision) =
+            self.apply_audited(expected, "put_policy", target, peer, |config| {
+                let existing = config.policies.iter().position(|p| p.name == policy.name);
+                match existing {
+                    Some(_) => {
+                        let mut next = std::mem::take(&mut config.policies);
+                        for slot in next.iter_mut() {
+                            if slot.name == policy.name {
+                                *slot = policy.clone();
+                            }
                         }
+                        config.policies = next;
                     }
-                    config.policies = next;
+                    None => config.policies.push(policy.clone()),
                 }
-                None => config.policies.push(policy.clone()),
-            }
-        })?;
+            })?;
         Ok(self.view_from(&config, revision))
     }
 
     /// Remove a policy by name.
-    pub fn delete_policy(&self, expected: u64, name: &str) -> Result<ConfigView> {
-        let (config, revision) = self.apply(expected, |config| {
-            config.policies.retain(|p| p.name != name);
-        })?;
+    pub fn delete_policy(
+        &self,
+        expected: u64,
+        name: &str,
+        peer: Option<SocketAddr>,
+    ) -> Result<ConfigView> {
+        let target = name.to_string();
+        let (config, revision) =
+            self.apply_audited(expected, "delete_policy", target, peer, |config| {
+                config.policies.retain(|p| p.name != name);
+            })?;
         Ok(self.view_from(&config, revision))
     }
 }
@@ -407,6 +535,23 @@ fn parse_if_match(raw: &str) -> Option<u64> {
         return None;
     }
     value[1..value.len() - 1].parse().ok()
+}
+
+/// The operation a write would perform, or `None` for anything that is not a
+/// change to the configuration.
+///
+/// Derived from the method and path alone, so an attempt refused before its
+/// body is read — a missing `If-Match`, a document that will not parse — can
+/// still say what it was trying to do. An unknown path is `None`: a 404 is not
+/// an attempted change and has nothing to name.
+fn write_action(method: &str, path: &str) -> Option<&'static str> {
+    match (method, path) {
+        ("PUT", "/api/routes") => Some("put_route"),
+        ("DELETE", "/api/routes") => Some("delete_route"),
+        ("PUT", "/api/policies") => Some("put_policy"),
+        ("DELETE", "/api/policies") => Some("delete_policy"),
+        _ => None,
+    }
 }
 
 /// Build a JSON response from any serializable value.
@@ -474,12 +619,47 @@ async fn read_json<T: serde::de::DeserializeOwned>(
     Ok(serde_json::from_slice(&bytes)?)
 }
 
+/// Read a write's body, recording the attempt when it does not parse.
+///
+/// A body that will not parse is a write that was attempted and refused, and
+/// the stream should say so. It is the signature of a misconfigured automation
+/// holding a valid credential — the kind of thing an operator wants to find out
+/// about afterwards, from the audit trail, rather than from a dashboard that has
+/// already forgotten the error.
+async fn read_write_body<T: serde::de::DeserializeOwned>(
+    state: &AdminState,
+    action: &'static str,
+    path: &str,
+    req: Request<Incoming>,
+    peer: Option<SocketAddr>,
+) -> std::result::Result<T, Error> {
+    match read_json(req).await {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            // The document is unreadable, so the endpoint is the only thing
+            // this attempt can name.
+            state.record_refused(action, path, &error, peer);
+            Err(error)
+        }
+    }
+}
+
 /// Answer one admin plane request.
 ///
 /// Reads never mutate; writes are refused unless the plane is writable *and*
 /// the request carries the credential. The two checks are separate because a
 /// misconfigured token must not silently turn into an open write endpoint.
-pub async fn handle(state: Arc<AdminState>, req: Request<Incoming>) -> Response<GatewayBody> {
+///
+/// `peer` is where the request came from. It is recorded against every write
+/// that gets past authentication, because it is the only identity this plane
+/// has: one shared bearer token means there is no per-operator name to put in
+/// the line. The module documentation covers what is recorded and what is
+/// deliberately not.
+pub async fn handle(
+    state: Arc<AdminState>,
+    req: Request<Incoming>,
+    peer: Option<SocketAddr>,
+) -> Response<GatewayBody> {
     let (parts, body) = req.into_parts();
     let path = parts.uri.path().to_string();
     let method = parts.method.clone();
@@ -525,15 +705,26 @@ pub async fn handle(state: Arc<AdminState>, req: Request<Incoming>) -> Response<
     // matcher, and reports success. Requiring it makes the guarantee one the
     // server owns instead of one the client happens to remember.
     let expected = if is_write {
-        match parts
-            .headers
-            .get(header::IF_MATCH)
-            .and_then(|v| v.to_str().ok())
-        {
-            None => return error_response(&Error::IfMatchRequired),
-            Some(raw) => match parse_if_match(raw) {
-                Some(revision) => revision,
-                None => return error_response(&Error::BadIfMatch),
+        match write_action(method.as_str(), path.as_str()) {
+            // Not a change this plane implements. The 404 below is the whole
+            // story: there is no object to name and nothing worth recording.
+            None => 0,
+            Some(action) => match parts
+                .headers
+                .get(header::IF_MATCH)
+                .and_then(|v| v.to_str().ok())
+            {
+                None => {
+                    state.record_refused(action, &path, &Error::IfMatchRequired, peer);
+                    return error_response(&Error::IfMatchRequired);
+                }
+                Some(raw) => match parse_if_match(raw) {
+                    Some(revision) => revision,
+                    None => {
+                        state.record_refused(action, &path, &Error::BadIfMatch, peer);
+                        return error_response(&Error::BadIfMatch);
+                    }
+                },
             },
         }
     } else {
@@ -545,24 +736,29 @@ pub async fn handle(state: Arc<AdminState>, req: Request<Incoming>) -> Response<
     let result = match (method.as_str(), path.as_str()) {
         ("GET", "/api/config") => Ok(state.view()),
         ("PUT", "/api/routes") => {
-            let parsed: std::result::Result<RouteRequest, Error> = read_json(req).await;
-            match parsed {
-                Ok(body) => state.put_route(expected, body.route),
+            match read_write_body::<RouteRequest>(&state, "put_route", &path, req, peer).await {
+                Ok(body) => state.put_route(expected, body.route, peer),
                 Err(e) => Err(e),
             }
         }
-        ("DELETE", "/api/routes") => match read_json::<NameRequest>(req).await {
-            Ok(body) => state.delete_route(expected, &body.name),
-            Err(e) => Err(e),
-        },
-        ("PUT", "/api/policies") => match read_json::<PolicyRequest>(req).await {
-            Ok(body) => state.put_policy(expected, body.policy),
-            Err(e) => Err(e),
-        },
-        ("DELETE", "/api/policies") => match read_json::<NameRequest>(req).await {
-            Ok(body) => state.delete_policy(expected, &body.name),
-            Err(e) => Err(e),
-        },
+        ("DELETE", "/api/routes") => {
+            match read_write_body::<NameRequest>(&state, "delete_route", &path, req, peer).await {
+                Ok(body) => state.delete_route(expected, &body.name, peer),
+                Err(e) => Err(e),
+            }
+        }
+        ("PUT", "/api/policies") => {
+            match read_write_body::<PolicyRequest>(&state, "put_policy", &path, req, peer).await {
+                Ok(body) => state.put_policy(expected, body.policy, peer),
+                Err(e) => Err(e),
+            }
+        }
+        ("DELETE", "/api/policies") => {
+            match read_write_body::<NameRequest>(&state, "delete_policy", &path, req, peer).await {
+                Ok(body) => state.delete_policy(expected, &body.name, peer),
+                Err(e) => Err(e),
+            }
+        }
         _ => return proxy::text_response(StatusCode::NOT_FOUND, "not found"),
     };
 

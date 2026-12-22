@@ -105,6 +105,16 @@ impl Gateway {
         self.metrics.clone()
     }
 
+    /// The audit trail, shared with the admin plane.
+    ///
+    /// Configuration changes go through the same writer as request decisions,
+    /// so one stream and one `--audit-log` collect everything this gateway will
+    /// commit to. Rewriting the route table is a more consequential event than
+    /// any single request, and it was the only one that left no durable trace.
+    pub fn auditor(&self) -> Arc<Auditor> {
+        Arc::clone(&self.auditor)
+    }
+
     /// Handle one inbound request end to end.
     ///
     /// The order matters. Routing happens before authentication so an
@@ -532,14 +542,19 @@ pub async fn run_admin(
     listener: tokio::net::TcpListener,
 ) -> Result<()> {
     loop {
-        let (stream, _peer) = listener.accept().await?;
+        // The peer address is kept, unlike on a listener that only serves
+        // static content: a configuration change is attributed to the
+        // connection it arrived on, which is the only identity the admin plane
+        // has. One shared bearer token means there is no per-operator name to
+        // record.
+        let (stream, peer) = listener.accept().await?;
         let state = state.clone();
         tokio::spawn(async move {
             let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
             let service = hyper::service::service_fn(move |req: Request<Incoming>| {
                 let state = state.clone();
                 async move {
-                    let response = admin::handle(state, req).await;
+                    let response = admin::handle(state, req, Some(peer)).await;
                     Ok::<_, Infallible>(response)
                 }
             });
@@ -552,7 +567,11 @@ pub async fn run_admin(
 }
 
 /// Generate an identifier that is unique within the process.
-fn request_id() -> String {
+///
+/// Used by both planes, so a configuration change carries an identifier of the
+/// same shape as a request decision's and the two kinds of line in one stream
+/// are recognisably the same kind of thing.
+pub(crate) fn request_id() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
     format!("{:x}-{:x}", now_ms(), seq)

@@ -60,13 +60,85 @@ effect = "allow"
     Config::from_toml(&text).expect("config must parse")
 }
 
+/// A writer that appends into a buffer the test can read back.
+///
+/// The plane it stands in for writes its audit stream to `--audit-log`; these
+/// tests want the same bytes without a file on disk. `Auditor` owns its writer,
+/// so the buffer is shared rather than borrowed.
+#[derive(Clone)]
+struct RecordingSink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for RecordingSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The audit stream of a recorded plane, read back after the fact.
+struct AuditLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl AuditLog {
+    /// Every line written, parsed.
+    ///
+    /// A line that does not parse fails the test rather than being skipped: the
+    /// stream is JSON lines by contract, and a torn or malformed line is
+    /// exactly the defect worth catching here.
+    fn lines(&self) -> Vec<Value> {
+        let text = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+        text.lines()
+            .map(|line| serde_json::from_str(line).expect("every audit line is JSON"))
+            .collect()
+    }
+
+    /// The configuration-change lines, which are what these tests are about.
+    fn changes(&self) -> Vec<Value> {
+        self.lines()
+            .into_iter()
+            .filter(|line| line["event"] == "config_change")
+            .collect()
+    }
+
+    /// The raw stream, for an assertion message that has to explain an empty one.
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).to_string()
+    }
+}
+
 /// Start an admin plane on an ephemeral port and return its address plus the
 /// gateway it is backed by.
 async fn spawn_admin(
     config: Config,
     config_path: Option<std::path::PathBuf>,
 ) -> (std::net::SocketAddr, Arc<Gateway>) {
-    let gateway = Arc::new(Gateway::new(config, Auditor::new(Box::new(std::io::sink()))).unwrap());
+    spawn_with(config, config_path, Auditor::new(Box::new(std::io::sink()))).await
+}
+
+/// The same plane, with its audit stream kept where the test can read it.
+///
+/// Separate from [`spawn_admin`] because most of this suite is not about the
+/// audit trail and should not have to carry a buffer around; the tests that are
+/// take this one instead.
+async fn spawn_admin_recording(
+    config: Config,
+    config_path: Option<std::path::PathBuf>,
+) -> (std::net::SocketAddr, Arc<Gateway>, AuditLog) {
+    let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = RecordingSink(std::sync::Arc::clone(&buffer));
+    let (addr, gateway) = spawn_with(config, config_path, Auditor::new(Box::new(sink))).await;
+    (addr, gateway, AuditLog(buffer))
+}
+
+/// Bind a listener, wire it to `config` and an audit `auditor`, and serve it.
+async fn spawn_with(
+    config: Config,
+    config_path: Option<std::path::PathBuf>,
+    auditor: Auditor,
+) -> (std::net::SocketAddr, Arc<Gateway>) {
+    let gateway = Arc::new(Gateway::new(config, auditor).unwrap());
     let state =
         Arc::new(ztgw_gateway::admin::AdminState::new(gateway.clone(), config_path).unwrap());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1105,4 +1177,248 @@ async fn a_save_preserves_the_configuration_file_mode() {
     );
 
     let _ = std::fs::remove_file(&path);
+}
+
+/// An applied change is one line, and it names what it did.
+///
+/// This is the line that was missing. Rewriting the route table is the most
+/// consequential event this gateway commits to, and until now its only trace was
+/// an `info!` on stderr that a deployment's log shipping may or may not keep.
+/// The assertions are the ones a reader of the stream would need: which
+/// operation, on what, whether it landed, which revision it produced, and where
+/// it came from.
+#[tokio::test]
+async fn an_applied_change_is_one_line_naming_what_it_did() {
+    let config = config_for(Some(TOKEN));
+    let path = temp_config(&config);
+    let (addr, _gw, audit) = spawn_admin_recording(config, Some(path.clone())).await;
+
+    let before = current_revision(addr, Some(TOKEN)).await;
+    let (status, body) = call(
+        addr,
+        "PUT",
+        "/api/routes",
+        Some(TOKEN),
+        Some(r#"{"route":{"name":"internal","upstream":"http://127.0.0.1:3000"}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+
+    let changes = audit.changes();
+    assert_eq!(changes.len(), 1, "one write, one line: {}", audit.text());
+
+    let line = &changes[0];
+    assert_eq!(line["event"], "config_change");
+    assert_eq!(line["action"], "put_route");
+    assert_eq!(line["target"], "internal");
+    assert_eq!(line["outcome"], "applied");
+    assert!(
+        line["reason"].is_null(),
+        "an applied change has nothing to explain"
+    );
+    assert_eq!(
+        line["revision"].as_u64(),
+        Some(before + 1),
+        "the line must carry the revision this write produced"
+    );
+    // The peer address is the only identity the admin plane has: one shared
+    // bearer token means there is no per-operator name to record instead.
+    let remote = line["remote_addr"].as_str().unwrap_or("");
+    assert!(
+        remote.starts_with("127.0.0.1:"),
+        "the write must be attributed to the connection it arrived on, got {remote:?}"
+    );
+    assert!(
+        !line["request_id"].as_str().unwrap_or("").is_empty(),
+        "a line with no identifier cannot be lined up with anything"
+    );
+
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A delete is recorded against the rule it removed, not the endpoint it went to.
+///
+/// `action` and `target` are the two fields a reader filters on, and the two
+/// most likely to be wrong in a way nothing else would catch: a delete recorded
+/// as a put, or against `/api/policies` instead of the policy's name, still
+/// leaves a line that looks entirely plausible.
+#[tokio::test]
+async fn a_delete_is_recorded_against_the_rule_it_removed() {
+    let config = config_for(Some(TOKEN));
+    let path = temp_config(&config);
+    let (addr, gw, audit) = spawn_admin_recording(config, Some(path.clone())).await;
+
+    let (status, body) = call(
+        addr,
+        "DELETE",
+        "/api/policies",
+        Some(TOKEN),
+        Some(r#"{"name":"open"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(gw.config().policies.len(), 0, "and the rule really went");
+
+    let changes = audit.changes();
+    assert_eq!(changes.len(), 1, "one write, one line: {}", audit.text());
+    assert_eq!(changes[0]["action"], "delete_policy");
+    assert_eq!(changes[0]["target"], "open");
+    assert_eq!(changes[0]["outcome"], "applied");
+
+    let _ = std::fs::remove_file(&path);
+}
+/// A refused change is recorded too, and says why.
+///
+/// The refusal is the more interesting of the two lines. An applied change says
+/// what the route table now looks like; a refused one says somebody tried to
+/// change it and did not — a stale dashboard, an automation built against an
+/// older revision, or something holding the credential. A trail that kept only
+/// the successes would show a gap exactly where the attempt was.
+#[tokio::test]
+async fn a_refused_change_records_why_it_did_not_land() {
+    let config = config_for(Some(TOKEN));
+    let path = temp_config(&config);
+    let (addr, gw, audit) = spawn_admin_recording(config, Some(path.clone())).await;
+
+    let before = current_revision(addr, Some(TOKEN)).await;
+    // Land one change, so the revision below is spent by the time it is used.
+    let (status, body) = call(
+        addr,
+        "PUT",
+        "/api/routes",
+        Some(TOKEN),
+        Some(r#"{"route":{"name":"api","upstream":"http://127.0.0.1:8080"}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+
+    // The same write again, at the revision it started from.
+    let (status, _) = send(
+        addr,
+        "PUT",
+        "/api/routes",
+        Some(TOKEN),
+        Some(r#"{"route":{"name":"api","upstream":"http://127.0.0.1:9090"}}"#),
+        Some(&format!("\"{before}\"")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let changes = audit.changes();
+    assert_eq!(
+        changes.len(),
+        2,
+        "one applied and one refused, in order: {}",
+        audit.text()
+    );
+
+    let refused = &changes[1];
+    assert_eq!(refused["outcome"], "refused");
+    assert_eq!(refused["action"], "put_route");
+    assert_eq!(refused["target"], "api");
+    let reason = refused["reason"].as_str().unwrap_or("");
+    assert!(
+        reason.contains("configuration changed"),
+        "the line must explain the refusal, got {reason:?}"
+    );
+    assert_eq!(
+        refused["revision"].as_u64(),
+        Some(before + 1),
+        "a refusal reports the revision the plane is at, not the one it wanted"
+    );
+    assert_eq!(gw.config().routes.len(), 1, "and nothing landed");
+
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A body that will not parse is an attempted change that was refused.
+///
+/// This is the shape a misconfigured automation leaves behind: it holds a valid
+/// credential, it is sending writes, and none of them land. The dashboard has
+/// forgotten the error by the time anybody looks; the audit stream has not.
+#[tokio::test]
+async fn an_unreadable_body_is_recorded_as_a_refusal() {
+    let config = config_for(Some(TOKEN));
+    let path = temp_config(&config);
+    let (addr, gw, audit) = spawn_admin_recording(config, Some(path.clone())).await;
+
+    let (status, _) = call(
+        addr,
+        "PUT",
+        "/api/routes",
+        Some(TOKEN),
+        Some("not json at all"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let changes = audit.changes();
+    assert_eq!(
+        changes.len(),
+        1,
+        "one refused write, one line: {}",
+        audit.text()
+    );
+    assert_eq!(changes[0]["outcome"], "refused");
+    assert_eq!(changes[0]["action"], "put_route");
+    // Nothing in the document was readable, so the endpoint is the only thing
+    // this attempt can name.
+    assert_eq!(changes[0]["target"], "/api/routes");
+    assert!(!changes[0]["reason"].is_null(), "a refusal always says why");
+    assert_eq!(gw.config().routes.len(), 1, "and nothing landed");
+
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A write that never proved it could change anything leaves no trace.
+///
+/// This is the rule that keeps the audit log writable only by somebody who
+/// passed the credential check, and it is an availability rule as much as a
+/// security one: the admin plane has no rate limiter, so a line per
+/// refused-at-the-door write would be a line per request anybody who can reach
+/// the port can send — and a log an attacker can fill is a log that no longer
+/// says anything. Both refusals here are dead ends, and neither is worth a
+/// line. Reads are silent for the same reason.
+#[tokio::test]
+async fn a_write_refused_at_the_door_is_not_recorded() {
+    let config = config_for(Some(TOKEN));
+    // No config path, so the plane refuses every write, credential or not.
+    let (addr, gw, audit) = spawn_admin_recording(config, None).await;
+
+    let (status, _) = send(
+        addr,
+        "PUT",
+        "/api/routes",
+        None,
+        Some(r#"{"route":{"name":"evil","upstream":"http://evil.test"}}"#),
+        Some("\"0\""),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "no credential, no write");
+
+    let (status, _) = send(
+        addr,
+        "PUT",
+        "/api/routes",
+        Some(TOKEN),
+        Some(r#"{"route":{"name":"evil","upstream":"http://evil.test"}}"#),
+        Some("\"0\""),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a credential with nowhere to persist to is still no write"
+    );
+
+    let (status, _) = call(addr, "GET", "/api/config", Some(TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK, "reads still work");
+
+    assert!(
+        audit.changes().is_empty(),
+        "nothing landed and nobody proved they could, so there is nothing to \
+         record: {}",
+        audit.text()
+    );
+    assert_eq!(gw.config().routes.len(), 1);
 }

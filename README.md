@@ -41,7 +41,8 @@ for the rest of the request's life. ztgw assumes nothing is trusted:
   routing, authentication or auditing, so a flood cannot spend a signature
   verification, an audit line, or an upstream connection.
 - **Everything is recorded.** One JSON audit line per request, with the subject,
-  the decision, the policy that decided it, and the reason.
+  the decision, the policy that decided it, and the reason — and one per route or
+  policy change made through the admin plane.
 
 ## Quick start
 
@@ -320,6 +321,13 @@ keys — keep a copy under version control if the file is hand-maintained.
 Edits apply to new requests only; a request already in flight keeps the
 configuration it started with.
 
+Every write that proves it can change something leaves a `config_change` line in
+the audit stream, applied or refused, naming the action, the target, the revision
+and the peer address it arrived on — see [Audit trail](#audit-trail). Writes
+refused at the door leave nothing: with no rate limiter on this plane, a line per
+refused request would be a line per request anybody who can reach the port can
+send.
+
 > **A write must say which revision it is based on.** `GET /api/config` returns a
 > `revision`, and every successful response also carries it as an `ETag`. Send it
 > back as `If-Match: "<n>"` and the change is applied only if nothing moved since
@@ -350,6 +358,28 @@ A request refused by the rate limiter produces **no audit line** — it is turne
 away before the audit stage, and writing one per flooded request would put the
 flood straight into the audit log. It is visible in `ztgw_rate_limited_total`
 instead.
+
+The stream carries one other shape, split off by its `event` field: one line per
+configuration change made through the admin plane, applied or refused.
+
+```json
+{"event":"config_change","ts_ms":1797678112239,"request_id":"1a28df71def-4","action":"put_route","target":"internal","outcome":"applied","reason":null,"revision":3,"remote_addr":"127.0.0.1:51136"}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `action` | `put_route`, `delete_route`, `put_policy` or `delete_policy`. |
+| `target` | The route or policy the write named — or the endpoint, when the body was unreadable and there was nothing else to name. |
+| `outcome` | `applied`, or `refused`. |
+| `revision` | The revision the change produced. A refusal reports the revision the plane is *at*, so a stale write shows how far behind its caller was. |
+| `reason` | `null` when applied; the reason otherwise. |
+| `remote_addr` | Where the write came from. The plane has one shared bearer token, so this is the only identity available. |
+
+A change that did not land is a refusal whatever the reason — a spent `If-Match`,
+a body that will not parse, a save that failed. Writes refused *at the door* (no
+credential, or a read-only plane) produce no line, for the reason above: this
+plane has no rate limiter. [ADR 0008](docs/adr/0008-configuration-changes-are-recorded-in-the-audit-stream.md)
+records why the two shapes share a stream.
 
 Audit writes are serialized through a mutex so concurrent requests cannot
 interleave partial lines, and **write failures are swallowed** — auditing must
@@ -407,7 +437,7 @@ ztgw-tls ─► ztgw-keyd
 does not need to name the sub-crates directly.
 
 ```sh
-cargo test                                  # 169 tests: unit, integration, e2e
+cargo test                                  # 175 tests: unit, integration, e2e
 cargo clippy --all-targets -- -D warnings   # must stay clean
 cargo fmt
 cargo doc --no-deps                         # broken doc links are errors in CI
@@ -556,7 +586,7 @@ The build is gated, not just checked:
 | --- | --- |
 | `cargo fmt --check` | Formatting |
 | `cargo clippy -D warnings` | Plus `unwrap_used`, `expect_used`, `panic`, `indexing_slicing` in shipped code |
-| `cargo test --locked` | 169 tests; `--locked` fails if `Cargo.lock` drifted |
+| `cargo test --locked` | 175 tests; `--locked` fails if `Cargo.lock` drifted |
 | `node crates/ztgw-gateway/tests/dashboard.mjs` | The embedded dashboard's client logic, which `cargo test` cannot see |
 | `cargo doc -D warnings` | Broken intra-doc links |
 | `cargo deny check` | Advisories, licences, banned crates, sources |
